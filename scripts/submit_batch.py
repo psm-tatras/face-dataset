@@ -25,6 +25,10 @@ The classifier's <name>_conf.json next to each domain file is read too: a paper
 below --min-conf (default 0.8) gets the mixed set, whatever its label.
 Give a rerun (--ids) the same --domains as the original run (run.json records it).
 
+Citing papers that look like reviews, surveys, lecture notes or talks (see
+review_reason) are skipped and not counted in N; run.json lists them with the
+matched phrase. --keep-reviews grades them anyway.
+
 Processed tracking: download adds every successfully graded pair to
 outputs/batches/processed_ids.txt. create skips those pairs and the pairs of
 submitted batches not yet downloaded; an M whose pairs are all done is skipped
@@ -47,6 +51,7 @@ Files in outputs/batches/<run_id>/:
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -82,6 +87,36 @@ CANCEL_POLL = 30
 
 def _text(x) -> str:
     return x.strip() if isinstance(x, str) else ""
+
+
+# Reviews, surveys, lectures and talks make poor citing papers: they have no
+# method of their own and cite a whole area, so every reference grades M.
+_REVIEW_TITLE = re.compile(
+    r"\b(review|survey|overview|lectures?|lecture notes|tutorial|primer|"
+    r"introduction to|status of|progress in|recent (developments|advances|progress)|"
+    r"perspectives? on)\b", re.I)
+_REVIEW_ANYWHERE = re.compile(
+    r"\b(this|the present|our) (review|survey|overview)\b|\bin this (review|survey)\b|"
+    r"\b(these|the present) (lectures|lecture notes|notes)\b|"
+    r"\bthis (article|paper|chapter|contribution|report) "
+    r"(reviews|surveys|summari[sz]es|gives an overview)\b|"
+    r"\breview article\b|\b(invited|plenary) talk\b|\btalk (given|presented|delivered) at\b|"
+    r"\bcontribution to the proceedings\b|\bto appear in the proceedings\b", re.I)
+# Only in the first sentence: research papers often say "we briefly review X" later on.
+_REVIEW_OPENING = re.compile(
+    r"\b(we|i) (briefly )?(review|survey|summari[sz]e|give an overview|present an overview)\b", re.I)
+
+
+def review_reason(title: str, abstract: str) -> str | None:
+    """Why M looks like a review, survey, lecture notes or talk; None if it does not."""
+    if m := _REVIEW_TITLE.search(title):
+        return f"title: {m.group(0)}"
+    if m := _REVIEW_ANYWHERE.search(abstract):
+        return f"abstract: {m.group(0)}"
+    first = re.split(r"(?<=[.!?])\s+", abstract.strip(), maxsplit=1)[0]
+    if m := _REVIEW_OPENING.search(first):
+        return f"first sentence: {m.group(0)}"
+    return None
 
 
 def load_paper(path: Path):
@@ -167,7 +202,7 @@ def _read_domains(paths: list[str]) -> tuple[dict[str, str], dict[str, float]]:
 def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
            ids_file: str | None = None, data: list[str] = (),
            domain_files: list[str] | None = None, min_conf: float = 0.8,
-           no_domains: bool = False) -> None:
+           no_domains: bool = False, keep_reviews: bool = False) -> None:
     """Build one chat request per (M, R) pair and submit them.
 
     Either the first n_m usable papers, or exactly the pairs listed in ids_file.
@@ -211,8 +246,9 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         print(f"--ids: processed pairs are re-sent; skipping {len(pending)} in batches not yet downloaded")
 
     lines, pairs, used = [], [], []
-    skipped = {"example_m": [], "m_no_abstract": [], "r_no_abstract": [],
+    skipped = {"example_m": [], "m_no_abstract": [], "review_m": [], "r_no_abstract": [],
                "done_m": [], "partly_done_m": []}
+    review_why: dict[str, str] = {}
     for f in files:
         if want is None and len(used) == n_m:
             break
@@ -224,6 +260,10 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
             continue
         if not m_abs:
             skipped["m_no_abstract"].append(m_id)
+            continue
+        if not keep_reviews and (why := review_reason(m_title, m_abs)):
+            skipped["review_m"].append(m_id)   # not counted in n_m
+            review_why[m_id] = why
             continue
         domain, conf = domains.get(m_id), confs.get(m_id)
         low_conf = conf is not None and conf < min_conf
@@ -300,6 +340,8 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "m_ids": used,
         "n_requests": len(lines),
         "skipped": {k: v for k, v in skipped.items() if v},
+        "keep_reviews": keep_reviews,
+        "review_reasons": review_why,                   # m_id -> matched phrase
         "dry_run": dry_run,
     }
     print(f"run {run_id}: {len(used)} papers, {len(lines)} requests -> {out}")
@@ -311,6 +353,8 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
     for k, v in skipped.items():
         if v:
             print(f"  skipped {k}: {len(v)}")
+    for m_id, why in list(review_why.items())[:5]:
+        print(f"    review: {m_id} ({why})")
 
     if not dry_run:
         client = OpenAI()
@@ -475,6 +519,8 @@ if __name__ == "__main__":
     a.add_argument("--desc", required=True, help="short description of this run")
     a.add_argument("--model", default=DEFAULT_MODEL)
     a.add_argument("--dry-run", action="store_true", help="write the files, do not upload")
+    a.add_argument("--keep-reviews", action="store_true",
+                   help="also grade citing papers that look like reviews, surveys, lectures or talks")
     b = sub.add_parser("download", help="download results if the batch is complete")
     b.add_argument("run_id")
     b.add_argument("--watch", type=int, default=0, metavar="SEC",
@@ -485,6 +531,6 @@ if __name__ == "__main__":
         if (args.n_m is None) == (args.ids is None):
             ap.error("create needs either n_m or --ids, not both")
         create(args.n_m, args.desc, args.model, args.dry_run, args.ids, args.data,
-               args.domains, args.min_conf, args.no_domains)
+               args.domains, args.min_conf, args.no_domains, args.keep_reviews)
     else:
         download(args.run_id, args.watch)

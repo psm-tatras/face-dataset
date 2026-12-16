@@ -22,7 +22,9 @@ import json
 import re
 from string import Template
 
-PROMPT_VERSION = "v1.4.1-fewshot"
+# v1.4.2: METHOD is NA (not L) when M's abstract only reviews or discusses and
+#         names no technique (physics reviews were graded L on every reference).
+PROMPT_VERSION = "v1.4.2-fewshot"
 
 ASPECTS = ["TASK", "METHOD", "RESULT", "POSITIONING"]
 KEYS = ASPECTS + ["OVERALL"]          # OVERALL: aspect-free importance of R to M
@@ -56,6 +58,11 @@ FOR EACH ASPECT, FOLLOW THESE STEPS IN ORDER
           If either one does not mention it at all, the grade is NA. Stop.
           NA means MISSING, not unrelated. Every abstract states a TASK, so
           TASK is almost never NA.
+          METHOD is mentioned only if the abstract names a specific
+          technique, model, calculation or setup. If M's abstract only says
+          it reviews, surveys or discusses models, results or corrections,
+          without saying how they are obtained, METHOD is NA, not L. If M
+          reviews one specific method and describes it, that is M's METHOD.
   Step 2. Both mention it. Are they related?
           Not related at all                         -> N
           Same broad area, or a generic tool only    -> L
