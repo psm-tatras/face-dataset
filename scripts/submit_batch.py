@@ -4,21 +4,30 @@ Every run gets a UUID as its run id; its folder is outputs/batches/<run_id>/.
 
 Usage:
     python scripts/submit_batch.py create 10 --desc "Luna v1.3.1, first 10 papers" [--model gpt-6-luna] [--dry-run]
+    python scripts/submit_batch.py create 100 --data 10K-data/facet_5K_1 --desc "5K_1, first 100"
     python scripts/submit_batch.py create --ids outputs/batches/<run_id>/failed_ids.txt --desc "rerun of <run_id>"
     python scripts/submit_batch.py download <run_id> [--watch 300]
 
 download cancels a running batch once failures pass a threshold (tokens/quota
 exhausted) and saves whatever finished; --watch keeps checking until it ends.
-create --ids rebuilds only the listed pairs (failed_ids.txt / missing_ids.txt).
+create --ids rebuilds only the listed pairs (failed_ids.txt / missing_ids.txt);
+give it the same --data as the original run (run.json records it).
+--data reads both archive formats (see load_paper); default is M_ARCHIVE.
+
+Processed tracking: download adds every successfully graded pair to
+outputs/batches/processed_ids.txt. create skips those pairs and the pairs of
+submitted batches not yet downloaded; an M whose pairs are all done is skipped
+and not counted in N, a partly done M sends only its missing pairs.
 
 Files in outputs/batches/<run_id>/:
     run.json        run id, description, model, prompt version, counts, skipped items
-    pairs.jsonl     one line per request: custom_id, m_id, r_id, cosine, bm25
+    pairs.jsonl     one line per request: custom_id, m_id, r_id + the file's scores
+                    (cosine, bm25 in the old format; facet_score in the new one)
     requests.jsonl  the batch input uploaded to OpenAI
     batch.json      OpenAI batch object (create, then refreshed by download)
     output.jsonl    raw OpenAI output            (download)
     errors.jsonl    OpenAI error file, if any    (download)
-    records.jsonl   parsed grades + cosine/bm25  (download)
+    records.jsonl   parsed grades + those scores (download)
     failed_ids.txt  requests that errored or gave an unusable reply (download)
     missing_ids.txt requests that never ran, e.g. after a cancel   (download)
 """
@@ -43,6 +52,8 @@ from utils import prompts as P  # noqa: E402
 load_dotenv(ROOT / ".env", override=True)
 
 BATCH_DIR = ROOT / "outputs" / "batches"
+# Every (M, R) pair graded successfully in a downloaded run; create skips these.
+PROCESSED_FILE = BATCH_DIR / "processed_ids.txt"
 ENDED = {"completed", "failed", "expired", "cancelled"}
 # Error codes meaning the account ran out of tokens / quota / budget.
 TOKEN_ERRORS = {"insufficient_quota", "billing_hard_limit_reached", "token_limit_exceeded"}
@@ -60,6 +71,57 @@ def _text(x) -> str:
     return x.strip() if isinstance(x, str) else ""
 
 
+def load_paper(path: Path):
+    """Read one citing-paper file in either archive format.
+
+    Returns (m_id, m_title, m_abstract, refs) with refs a list of
+    (r_id, title, abstract, scores), where scores holds whatever ranking
+    scores the file carries:
+      old (face_50_human_eval, <id>_he.json): refs[r_id] = {ref_title, ref_abstract,
+          ref_cosine, ref_bm25}                    -> {"cosine", "bm25"}
+      new (10K-data/facet_5K_*, <id>.json): references[r_id] = [{r_id: {title,
+          abstract, facet_score: {score, ...}, ...}}] -> {"facet_score"}
+    """
+    d = json.loads(path.read_text())
+    m_id = d.get("m_id") or path.stem.removesuffix("_he")
+    refs = []
+    if "references" in d:
+        for r_id, wrapped in d["references"].items():
+            r = wrapped[0][r_id] if isinstance(wrapped, list) else wrapped
+            refs.append((r_id, _text(r.get("title")), _text(r.get("abstract")),
+                         {"facet_score": (r.get("facet_score") or {}).get("score")}))
+    else:
+        for r_id, r in d["refs"].items():
+            refs.append((r_id, _text(r.get("ref_title")), _text(r.get("ref_abstract")),
+                         {"cosine": r.get("ref_cosine"), "bm25": r.get("ref_bm25")}))
+    return m_id, _text(d.get("m_title")), _text(d.get("m_abstract")), refs
+
+
+def _read_processed() -> set[str]:
+    """custom_ids (m_id__r_id) graded successfully in any downloaded run."""
+    if not PROCESSED_FILE.exists():
+        return set()
+    return {l.strip() for l in PROCESSED_FILE.read_text().splitlines() if l.strip()}
+
+
+def _add_processed(ids: list[str]) -> None:
+    """Merge ids into the processed list (kept sorted, no duplicates)."""
+    all_ids = _read_processed() | set(ids)
+    PROCESSED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROCESSED_FILE.write_text("".join(i + "\n" for i in sorted(all_ids)))
+
+
+def _pending_ids() -> set[str]:
+    """custom_ids in submitted batches whose results were not downloaded yet."""
+    ids = set()
+    for run_file in BATCH_DIR.glob("*/run.json"):
+        run = json.loads(run_file.read_text())
+        if run.get("openai_batch_id") and not run.get("ended_utc"):
+            pairs = run_file.parent / "pairs.jsonl"
+            ids |= {json.loads(l)["custom_id"] for l in pairs.read_text().splitlines() if l.strip()}
+    return ids
+
+
 def _read_ids(path: str) -> dict[str, set[str]]:
     """custom_ids file (one m_id__r_id per line) -> {m_id: {r_id, ...}}."""
     want: dict[str, set[str]] = {}
@@ -72,41 +134,48 @@ def _read_ids(path: str) -> dict[str, set[str]]:
 
 
 def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
-           ids_file: str | None = None) -> None:
+           ids_file: str | None = None, data: list[str] | None = None) -> None:
     """Build one chat request per (M, R) pair and submit them.
 
     Either the first n_m usable papers, or exactly the pairs listed in ids_file.
+    Papers come from the folders in `data` (default: M_ARCHIVE from .env).
     """
     run_id = str(uuid.uuid4())
-    files = sorted(Path(os.environ["M_ARCHIVE"]).rglob("*.json"))
+    data = [str(Path(d).resolve()) for d in (data or [os.environ["M_ARCHIVE"]])]
+    files = sorted((f for d in data for f in Path(d).rglob("*.json")), key=lambda f: f.name)
     want = _read_ids(ids_file) if ids_file else None
+    processed, pending = _read_processed(), _pending_ids()
+    done = processed | pending
+    print(f"skipping {len(processed)} processed pairs ({PROCESSED_FILE.name}) "
+          f"and {len(pending)} in batches not yet downloaded")
 
     lines, pairs, used = [], [], []
-    skipped = {"example_m": [], "m_no_abstract": [], "r_no_abstract": []}
+    skipped = {"example_m": [], "m_no_abstract": [], "r_no_abstract": [],
+               "done_m": [], "partly_done_m": []}
     for f in files:
         if want is None and len(used) == n_m:
             break
-        m_id = f.stem.removesuffix("_he")
-        if want is not None and m_id not in want:
+        if want is not None and f.stem.removesuffix("_he") not in want:
             continue
+        m_id, m_title, m_abs, refs = load_paper(f)
         if m_id in P.EXAMPLE_M_IDS:          # few-shot example papers never get graded
             skipped["example_m"].append(m_id)
             continue
-        d = json.loads(f.read_text())
-        m_title, m_abs = _text(d.get("m_title")), _text(d.get("m_abstract"))
         if not m_abs:
             skipped["m_no_abstract"].append(m_id)
             continue
-        used.append(m_id)
-        for r_id, r in d["refs"].items():
+        n_before, n_done = len(lines), 0
+        for r_id, r_title, r_abs, scores in refs:
             if want is not None and r_id not in want[m_id]:
                 continue
-            r_abs = _text(r.get("ref_abstract"))
             if not r_abs:
                 skipped["r_no_abstract"].append(f"{m_id}__{r_id}")
                 continue
             custom_id = f"{m_id}__{r_id}"
-            prompt = P.build_prompt(m_title, m_abs, _text(r.get("ref_title")), r_abs)
+            if custom_id in done:            # graded already, or in a batch not yet downloaded
+                n_done += 1
+                continue
+            prompt = P.build_prompt(m_title, m_abs, r_title, r_abs)
             lines.append({
                 "custom_id": custom_id,
                 "method": "POST",
@@ -118,8 +187,13 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
                     "response_format": {"type": "json_object"},
                 },
             })
-            pairs.append({"custom_id": custom_id, "m_id": m_id, "r_id": r_id,
-                          "cosine": r.get("ref_cosine"), "bm25": r.get("ref_bm25")})
+            pairs.append({"custom_id": custom_id, "m_id": m_id, "r_id": r_id, **scores})
+        if len(lines) > n_before:
+            used.append(m_id)
+            if n_done:
+                skipped["partly_done_m"].append(m_id)   # only its missing pairs are sent
+        elif n_done:
+            skipped["done_m"].append(m_id)   # every pair processed or pending: M not counted
 
     if want is not None:
         asked = {f"{m}__{r}" for m, rs in want.items() for r in rs}
@@ -127,6 +201,9 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         if not_found:
             print(f"  {len(not_found)} listed ids not built (not in archive or skipped), "
                   f"e.g. {not_found[:3]}")
+
+    if not lines:
+        sys.exit("nothing to submit: every selected pair is processed or already in a batch")
 
     # OpenAI rejects a whole batch if any custom_id repeats (e.g. X.json and X_he.json).
     dupes = [cid for cid, n in Counter(l["custom_id"] for l in lines).items() if n > 1]
@@ -143,6 +220,7 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "run_id": run_id,
         "description": desc,
         "ids_file": ids_file,
+        "data": data,
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model,
         "prompt_version": P.PROMPT_VERSION,
@@ -220,9 +298,16 @@ def download(run_id: str, watch: int = 0) -> None:
             break
         time.sleep(watch)
 
+    def mark_ended():
+        """Record the end, so create stops treating this run's pairs as pending."""
+        run["ended_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        run["final_status"] = batch.status
+        (out / "run.json").write_text(json.dumps(run, indent=1, ensure_ascii=False))
+
     if batch.status == "failed":                 # rejected as a whole, e.g. token_limit_exceeded
         for e in (batch.errors.data if batch.errors else []):
             print(f"  batch error {e.code}: {e.message}")
+        mark_ended()
         return
     if batch.status not in ENDED:
         return
@@ -246,6 +331,7 @@ def download(run_id: str, watch: int = 0) -> None:
         (out / "missing_ids.txt").write_text("".join(cid + "\n" for cid in missing))
         print(f"no output file (no request finished); see errors.jsonl; "
               f"{len(missing)} never ran -> missing_ids.txt")
+        mark_ended()
         return
     raw = client.files.content(batch.output_file_id).text
     (out / "output.jsonl").write_text(raw)
@@ -255,14 +341,14 @@ def download(run_id: str, watch: int = 0) -> None:
         p = json.loads(line)
         meta[p["custom_id"]] = p
 
-    n_ok = 0
+    ok_ids = []
     with open(out / "records.jsonl", "w") as f:
         for line in raw.splitlines():
             row = json.loads(line)
             cid = row["custom_id"]
             p = meta.get(cid, {})
             rec = {"run_id": run_id, "m_id": p.get("m_id"), "r_id": p.get("r_id"),
-                   "cosine": p.get("cosine"), "bm25": p.get("bm25"),
+                   **{k: v for k, v in p.items() if k not in ("custom_id", "m_id", "r_id")},
                    "prompt_version": run["prompt_version"]}
             try:
                 body = row["response"]["body"]
@@ -270,7 +356,7 @@ def download(run_id: str, watch: int = 0) -> None:
                 parsed = P.parse_reply(body["choices"][0]["message"]["content"])
                 rec["aspects"] = {a: parsed[a] for a in P.ASPECTS}
                 rec["overall"] = parsed["OVERALL"]
-                n_ok += 1
+                ok_ids.append(cid)
             except (KeyError, TypeError, IndexError, ValueError) as e:
                 rec["error"] = f"{type(e).__name__}: {e}"
                 failed.append(cid)
@@ -280,9 +366,13 @@ def download(run_id: str, watch: int = 0) -> None:
     seen = {json.loads(l)["custom_id"] for l in raw.splitlines() if l.strip()} | set(failed)
     missing = [cid for cid in meta if cid not in seen]
     (out / "missing_ids.txt").write_text("".join(cid + "\n" for cid in missing))
-    print(f"{n_ok} parsed, {len(failed)} failed/unusable -> {out / 'records.jsonl'}")
+    print(f"{len(ok_ids)} parsed, {len(failed)} failed/unusable -> {out / 'records.jsonl'}")
     if missing:
         print(f"  {len(missing)} requests never ran (batch {batch.status}) -> missing_ids.txt")
+    _add_processed(ok_ids)
+    mark_ended()
+    print(f"  {len(ok_ids)} pairs added to {PROCESSED_FILE} "
+          f"(failed/missing ones stay unprocessed, so the next create picks them up)")
 
 
 if __name__ == "__main__":
@@ -291,6 +381,8 @@ if __name__ == "__main__":
     a = sub.add_parser("create", help="build and submit a batch")
     a.add_argument("n_m", type=int, nargs="?", help="number of citing papers (first N usable, by file name)")
     a.add_argument("--ids", metavar="FILE", help="only these m_id__r_id pairs (e.g. failed_ids.txt)")
+    a.add_argument("--data", nargs="+", metavar="DIR",
+                   help="folder(s) of citing-paper JSON files (default: M_ARCHIVE in .env)")
     a.add_argument("--desc", required=True, help="short description of this run")
     a.add_argument("--model", default=DEFAULT_MODEL)
     a.add_argument("--dry-run", action="store_true", help="write the files, do not upload")
@@ -303,6 +395,6 @@ if __name__ == "__main__":
     if args.cmd == "create":
         if (args.n_m is None) == (args.ids is None):
             ap.error("create needs either n_m or --ids, not both")
-        create(args.n_m, args.desc, args.model, args.dry_run, args.ids)
+        create(args.n_m, args.desc, args.model, args.dry_run, args.ids, args.data)
     else:
         download(args.run_id, args.watch)
