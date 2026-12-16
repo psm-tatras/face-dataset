@@ -98,7 +98,7 @@ least at the level of its mechanism.
 
 | Grade | Criterion |
 |---|---|
-| E | M uses, extends, or replaces R's method; or M evaluates on R's dataset/benchmark (`DATA`). |
+| E | M uses, extends, or replaces R's method; or M evaluates on a dataset/benchmark that R introduces (`DATA`). Both papers merely using the same benchmark is not E: that is H on RESULT. |
 | H | R proposes a directly competing mechanism for the same purpose, or an analogous mechanism that plays the same role in M's approach even though R applies it to a different task (same idea, different realisation). |
 | M | Related technique family, or a similar mechanism that plays a different role than in M. |
 | L | Generic shared building block (e.g. "both use RNNs", "both use an optimiser"). |

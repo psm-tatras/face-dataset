@@ -18,7 +18,7 @@ import json
 import re
 from string import Template
 
-PROMPT_VERSION = "v1.3-fewshot"
+PROMPT_VERSION = "v1.3.1-fewshot"
 
 ASPECTS = ["TASK", "METHOD", "RESULT", "POSITIONING"]
 KEYS = ASPECTS + ["OVERALL"]          # OVERALL: aspect-free importance of R to M
@@ -54,13 +54,15 @@ FOR EACH ASPECT, FOLLOW THESE STEPS IN ORDER
           (e.g. both use CNNs, RNNs, an optimiser)
   Step 3. There is a specific link. Choose the highest grade that fits:
           E = M builds on R: M uses, extends, modifies or replaces R's method;
-              M evaluates on R's dataset; R states the exact gap that M fixes.
+              M evaluates on a dataset that R INTRODUCES; R states the exact
+              gap that M fixes. Both papers merely using the same dataset or
+              benchmark is never E.
               E needs words in M's ABSTRACT that refer to R's method, name R's
               dataset, or state R's gap. "M could use R", "R is useful for M"
               or "R is related to M" is never E. Without such words: at most H.
           H = R is a direct counterpart: same specific problem; competing or
-              very similar mechanism; results on the same benchmark; R states
-              the same limitation.
+              very similar mechanism; results on the same benchmark (H on
+              RESULT, not E); R states the same limitation.
           M = a real but indirect link: related technique, sub-problem,
               related finding or limitation.
 
