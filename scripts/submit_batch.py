@@ -3,27 +3,33 @@
 Every run gets a UUID as its run id; its folder is outputs/batches/<run_id>/.
 
 Usage:
-    python scripts/submit_batch.py create 10 --desc "Luna v1.3.1, first 10 papers" [--model gpt-6-luna] [--dry-run]
-    python scripts/submit_batch.py create 100 --data 10K-data/facet_5K_1 --desc "5K_1, first 100"
-    python scripts/submit_batch.py create --ids outputs/batches/<run_id>/failed_ids.txt --desc "rerun of <run_id>"
+    python scripts/submit_batch.py create 10 --input 10K-data/facet_5K_1 --desc "5K_1, first 10" [--model gpt-6-luna] [--dry-run]
+    python scripts/submit_batch.py create 100 --input 10K-data/facet_5K_1 10K-data/facet_5K_2 --desc "both, first 100"
+    python scripts/submit_batch.py create --ids outputs/batches/<run_id>/failed_ids.txt --input 10K-data/facet_5K_1 --desc "rerun of <run_id>"
     python scripts/submit_batch.py download <run_id> [--watch 300]
 
 download cancels a running batch once failures pass a threshold (tokens/quota
 exhausted) and saves whatever finished; --watch keeps checking until it ends.
 create --ids rebuilds only the listed pairs (failed_ids.txt / missing_ids.txt);
-give it the same --data as the original run (run.json records it).
---data reads both archive formats (see load_paper); default is M_ARCHIVE.
+give it the same --input as the original run (run.json records it as "data").
+--input (required; alias --data) names the folder(s) of citing-paper JSON files,
+searched recursively; both archive formats are read (see load_paper).
 
 Few-shot examples by field: --domains takes one or more {m_id: domain} files from
-notebooks/qwen_domain_classification.ipynb (default: DOMAINS in .env, if set).
+notebooks/qwen_domain_classification.ipynb (default: DOMAINS in .env, paths
+separated by spaces). create stops if neither is given; pass --no-domains to
+grade everything with the mixed set on purpose.
 Physics papers get the physics examples, CS/EESS/Statistics the CS ones, and
 everything else (maths, biology, unclassified, no --domains) the mixed set.
+The classifier's <name>_conf.json next to each domain file is read too: a paper
+below --min-conf (default 0.8) gets the mixed set, whatever its label.
 Give a rerun (--ids) the same --domains as the original run (run.json records it).
 
 Processed tracking: download adds every successfully graded pair to
 outputs/batches/processed_ids.txt. create skips those pairs and the pairs of
 submitted batches not yet downloaded; an M whose pairs are all done is skipped
-and not counted in N, a partly done M sends only its missing pairs.
+and not counted in N, a partly done M sends only its missing pairs. With --ids
+the listed pairs are sent even if processed (only pending ones are skipped).
 
 Files in outputs/batches/<run_id>/:
     run.json        run id, description, model, prompt version, counts, skipped items
@@ -139,40 +145,69 @@ def _read_ids(path: str) -> dict[str, set[str]]:
     return want
 
 
-def _read_domains(paths: list[str]) -> dict[str, str]:
-    """Merge {m_id: domain} files; a later file wins on a repeated m_id."""
+def _read_domains(paths: list[str]) -> tuple[dict[str, str], dict[str, float]]:
+    """Merge {m_id: domain} files and their <name>_conf.json confidence files.
+
+    A later file wins on a repeated m_id. A domain file without a conf file
+    next to it gives no confidences (its papers are never treated as low-confidence).
+    """
     domains: dict[str, str] = {}
-    for p in paths:
-        domains.update(json.loads(Path(p).read_text()))
-    return domains
+    conf: dict[str, float] = {}
+    for p in map(Path, paths):
+        domains.update(json.loads(p.read_text()))
+        conf_path = p.with_name(p.stem + "_conf.json")
+        if conf_path.exists():
+            conf.update(json.loads(conf_path.read_text()))
+        else:
+            print(f"  no {conf_path.name}: --min-conf not applied to {p.name}")
+    return domains, conf
 
 
 def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
-           ids_file: str | None = None, data: list[str] | None = None,
-           domain_files: list[str] | None = None) -> None:
+           ids_file: str | None = None, data: list[str] = (),
+           domain_files: list[str] | None = None, min_conf: float = 0.8,
+           no_domains: bool = False) -> None:
     """Build one chat request per (M, R) pair and submit them.
 
     Either the first n_m usable papers, or exactly the pairs listed in ids_file.
-    Papers come from the folders in `data` (default: M_ARCHIVE from .env).
-    domain_files pick each paper's few-shot example set (see field_for_domain).
+    Papers come from the input folders in `data`.
+    domain_files pick each paper's few-shot example set (see field_for_domain);
+    a paper whose classifier confidence is below min_conf gets the mixed set.
     """
     run_id = str(uuid.uuid4())
-    data = [str(Path(d).resolve()) for d in (data or [os.environ["M_ARCHIVE"]])]
+    data = [str(Path(d).resolve()) for d in data]
+    for d in data:
+        if not Path(d).is_dir():
+            sys.exit(f"input folder not found: {d}")
     if domain_files is None and os.getenv("DOMAINS"):
-        domain_files = [os.environ["DOMAINS"]]
+        domain_files = os.environ["DOMAINS"].split()
+    if not domain_files and not no_domains:
+        sys.exit("no domain files: pass --domains FILE... (or set DOMAINS in .env), "
+                 "or --no-domains to give every paper the mixed examples")
+    if no_domains:
+        domain_files = []
     domain_files = [str(Path(p).resolve()) for p in (domain_files or [])]
-    domains = _read_domains(domain_files)
+    domains, confs = _read_domains(domain_files)
     if domain_files:
-        print(f"domains for {len(domains)} papers from {len(domain_files)} file(s)")
+        print(f"domains for {len(domains)} papers from {len(domain_files)} file(s); "
+              f"below confidence {min_conf} -> mixed")
     else:
         print("no --domains: every paper gets the mixed example set")
     field_of_m: dict[str, str] = {}
+    low_conf_m: list[str] = []
     files = sorted((f for d in data for f in Path(d).rglob("*.json")), key=lambda f: f.name)
+    if not files:
+        sys.exit(f"no .json files in {data}")
+    print(f"{len(files)} paper files in {', '.join(data)}")
     want = _read_ids(ids_file) if ids_file else None
     processed, pending = _read_processed(), _pending_ids()
-    done = processed | pending
-    print(f"skipping {len(processed)} processed pairs ({PROCESSED_FILE.name}) "
-          f"and {len(pending)} in batches not yet downloaded")
+    if want is None:
+        done = processed | pending
+        print(f"skipping {len(processed)} processed pairs ({PROCESSED_FILE.name}) "
+              f"and {len(pending)} in batches not yet downloaded")
+    else:                                    # --ids is an explicit rerun: processed pairs are re-sent
+        done = pending
+        print(f"--ids: processed pairs are re-sent; skipping {len(pending)} in batches not yet downloaded")
 
     lines, pairs, used = [], [], []
     skipped = {"example_m": [], "m_no_abstract": [], "r_no_abstract": [],
@@ -189,8 +224,9 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         if not m_abs:
             skipped["m_no_abstract"].append(m_id)
             continue
-        domain = domains.get(m_id)
-        field = P.field_for_domain(domain)
+        domain, conf = domains.get(m_id), confs.get(m_id)
+        low_conf = conf is not None and conf < min_conf
+        field = "mixed" if low_conf else P.field_for_domain(domain)
         n_before, n_done = len(lines), 0
         for r_id, r_title, r_abs, scores in refs:
             if want is not None and r_id not in want[m_id]:
@@ -215,10 +251,12 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
                 },
             })
             pairs.append({"custom_id": custom_id, "m_id": m_id, "r_id": r_id,
-                          "domain": domain, "field": field, **scores})
+                          "domain": domain, "domain_conf": conf, "field": field, **scores})
         if len(lines) > n_before:
             used.append(m_id)
             field_of_m[m_id] = field
+            if low_conf:
+                low_conf_m.append(m_id)
             if n_done:
                 skipped["partly_done_m"].append(m_id)   # only its missing pairs are sent
         elif n_done:
@@ -253,6 +291,8 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "domain_files": domain_files,
         "fields": dict(Counter(field_of_m.values())),   # papers per example set
         "unclassified_m": [m for m in used if m not in domains],
+        "min_conf": min_conf,
+        "low_conf_m": low_conf_m,                       # domain known but unsure -> mixed
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model,
         "prompt_version": P.PROMPT_VERSION,
@@ -265,6 +305,8 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
     print(f"  example sets (papers): {run['fields']}")
     if domain_files and run["unclassified_m"]:
         print(f"  {len(run['unclassified_m'])} papers not in the domain file(s) -> mixed")
+    if low_conf_m:
+        print(f"  {len(low_conf_m)} papers below confidence {min_conf} -> mixed")
     for k, v in skipped.items():
         if v:
             print(f"  skipped {k}: {len(v)}")
@@ -416,11 +458,16 @@ if __name__ == "__main__":
     a = sub.add_parser("create", help="build and submit a batch")
     a.add_argument("n_m", type=int, nargs="?", help="number of citing papers (first N usable, by file name)")
     a.add_argument("--ids", metavar="FILE", help="only these m_id__r_id pairs (e.g. failed_ids.txt)")
-    a.add_argument("--data", nargs="+", metavar="DIR",
-                   help="folder(s) of citing-paper JSON files (default: M_ARCHIVE in .env)")
+    a.add_argument("-i", "--input", "--data", dest="data", nargs="+", metavar="DIR", required=True,
+                   help="input folder(s) of citing-paper JSON files, e.g. 10K-data/facet_5K_1")
     a.add_argument("--domains", nargs="+", metavar="FILE",
                    help="{m_id: domain} file(s) from the Qwen classifier; picks the "
                         "few-shot examples per paper (default: DOMAINS in .env; none -> mixed)")
+    a.add_argument("--no-domains", action="store_true",
+                   help="no domain files: every paper gets the mixed examples")
+    a.add_argument("--min-conf", type=float, default=0.8, metavar="P",
+                   help="papers whose domain confidence (<domains>_conf.json) is below P "
+                        "get the mixed examples (default 0.8; 0 disables)")
     a.add_argument("--desc", required=True, help="short description of this run")
     a.add_argument("--model", default=DEFAULT_MODEL)
     a.add_argument("--dry-run", action="store_true", help="write the files, do not upload")
@@ -434,6 +481,6 @@ if __name__ == "__main__":
         if (args.n_m is None) == (args.ids is None):
             ap.error("create needs either n_m or --ids, not both")
         create(args.n_m, args.desc, args.model, args.dry_run, args.ids, args.data,
-               args.domains)
+               args.domains, args.min_conf, args.no_domains)
     else:
         download(args.run_id, args.watch)
