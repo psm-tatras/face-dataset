@@ -14,6 +14,12 @@ create --ids rebuilds only the listed pairs (failed_ids.txt / missing_ids.txt);
 give it the same --data as the original run (run.json records it).
 --data reads both archive formats (see load_paper); default is M_ARCHIVE.
 
+Few-shot examples by field: --domains takes one or more {m_id: domain} files from
+notebooks/qwen_domain_classification.ipynb (default: DOMAINS in .env, if set).
+Physics papers get the physics examples, CS/EESS/Statistics the CS ones, and
+everything else (maths, biology, unclassified, no --domains) the mixed set.
+Give a rerun (--ids) the same --domains as the original run (run.json records it).
+
 Processed tracking: download adds every successfully graded pair to
 outputs/batches/processed_ids.txt. create skips those pairs and the pairs of
 submitted batches not yet downloaded; an M whose pairs are all done is skipped
@@ -133,15 +139,34 @@ def _read_ids(path: str) -> dict[str, set[str]]:
     return want
 
 
+def _read_domains(paths: list[str]) -> dict[str, str]:
+    """Merge {m_id: domain} files; a later file wins on a repeated m_id."""
+    domains: dict[str, str] = {}
+    for p in paths:
+        domains.update(json.loads(Path(p).read_text()))
+    return domains
+
+
 def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
-           ids_file: str | None = None, data: list[str] | None = None) -> None:
+           ids_file: str | None = None, data: list[str] | None = None,
+           domain_files: list[str] | None = None) -> None:
     """Build one chat request per (M, R) pair and submit them.
 
     Either the first n_m usable papers, or exactly the pairs listed in ids_file.
     Papers come from the folders in `data` (default: M_ARCHIVE from .env).
+    domain_files pick each paper's few-shot example set (see field_for_domain).
     """
     run_id = str(uuid.uuid4())
     data = [str(Path(d).resolve()) for d in (data or [os.environ["M_ARCHIVE"]])]
+    if domain_files is None and os.getenv("DOMAINS"):
+        domain_files = [os.environ["DOMAINS"]]
+    domain_files = [str(Path(p).resolve()) for p in (domain_files or [])]
+    domains = _read_domains(domain_files)
+    if domain_files:
+        print(f"domains for {len(domains)} papers from {len(domain_files)} file(s)")
+    else:
+        print("no --domains: every paper gets the mixed example set")
+    field_of_m: dict[str, str] = {}
     files = sorted((f for d in data for f in Path(d).rglob("*.json")), key=lambda f: f.name)
     want = _read_ids(ids_file) if ids_file else None
     processed, pending = _read_processed(), _pending_ids()
@@ -164,6 +189,8 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         if not m_abs:
             skipped["m_no_abstract"].append(m_id)
             continue
+        domain = domains.get(m_id)
+        field = P.field_for_domain(domain)
         n_before, n_done = len(lines), 0
         for r_id, r_title, r_abs, scores in refs:
             if want is not None and r_id not in want[m_id]:
@@ -175,7 +202,7 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
             if custom_id in done:            # graded already, or in a batch not yet downloaded
                 n_done += 1
                 continue
-            prompt = P.build_prompt(m_title, m_abs, r_title, r_abs)
+            prompt = P.build_prompt(m_title, m_abs, r_title, r_abs, field=field)
             lines.append({
                 "custom_id": custom_id,
                 "method": "POST",
@@ -187,9 +214,11 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
                     "response_format": {"type": "json_object"},
                 },
             })
-            pairs.append({"custom_id": custom_id, "m_id": m_id, "r_id": r_id, **scores})
+            pairs.append({"custom_id": custom_id, "m_id": m_id, "r_id": r_id,
+                          "domain": domain, "field": field, **scores})
         if len(lines) > n_before:
             used.append(m_id)
+            field_of_m[m_id] = field
             if n_done:
                 skipped["partly_done_m"].append(m_id)   # only its missing pairs are sent
         elif n_done:
@@ -221,6 +250,9 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "description": desc,
         "ids_file": ids_file,
         "data": data,
+        "domain_files": domain_files,
+        "fields": dict(Counter(field_of_m.values())),   # papers per example set
+        "unclassified_m": [m for m in used if m not in domains],
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model,
         "prompt_version": P.PROMPT_VERSION,
@@ -230,6 +262,9 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "dry_run": dry_run,
     }
     print(f"run {run_id}: {len(used)} papers, {len(lines)} requests -> {out}")
+    print(f"  example sets (papers): {run['fields']}")
+    if domain_files and run["unclassified_m"]:
+        print(f"  {len(run['unclassified_m'])} papers not in the domain file(s) -> mixed")
     for k, v in skipped.items():
         if v:
             print(f"  skipped {k}: {len(v)}")
@@ -383,6 +418,9 @@ if __name__ == "__main__":
     a.add_argument("--ids", metavar="FILE", help="only these m_id__r_id pairs (e.g. failed_ids.txt)")
     a.add_argument("--data", nargs="+", metavar="DIR",
                    help="folder(s) of citing-paper JSON files (default: M_ARCHIVE in .env)")
+    a.add_argument("--domains", nargs="+", metavar="FILE",
+                   help="{m_id: domain} file(s) from the Qwen classifier; picks the "
+                        "few-shot examples per paper (default: DOMAINS in .env; none -> mixed)")
     a.add_argument("--desc", required=True, help="short description of this run")
     a.add_argument("--model", default=DEFAULT_MODEL)
     a.add_argument("--dry-run", action="store_true", help="write the files, do not upload")
@@ -395,6 +433,7 @@ if __name__ == "__main__":
     if args.cmd == "create":
         if (args.n_m is None) == (args.ids is None):
             ap.error("create needs either n_m or --ids, not both")
-        create(args.n_m, args.desc, args.model, args.dry_run, args.ids, args.data)
+        create(args.n_m, args.desc, args.model, args.dry_run, args.ids, args.data,
+               args.domains)
     else:
         download(args.run_id, args.watch)

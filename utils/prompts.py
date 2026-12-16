@@ -1,5 +1,5 @@
 """
-FACET — LLM annotator prompt (prototype, CS papers). Simple version.
+FACET — LLM annotator prompt (CS and physics papers). Simple version.
 
 One call per (M, R) pair. The model reads both abstracts and grades every
 aspect, or returns NA when the aspect is not stated in M's or R's abstract.
@@ -11,6 +11,10 @@ Output:
    "POSITIONING": {"grade": "L",  "reason": "..."},
    "OVERALL":     {"grade": "M",  "reason": "..."}}
 
+Field-neutral definitions are shared. By default one mixed example set (CS and
+physics) is used, so no field label is needed; build_prompt(..., field="cs" |
+"physics") selects a field-specific set if the field is known.
+
 This file only builds the prompt and parses the reply. It makes no model calls.
 """
 
@@ -18,7 +22,7 @@ import json
 import re
 from string import Template
 
-PROMPT_VERSION = "v1.3.1-fewshot"
+PROMPT_VERSION = "v1.4.1-fewshot"
 
 ASPECTS = ["TASK", "METHOD", "RESULT", "POSITIONING"]
 KEYS = ASPECTS + ["OVERALL"]          # OVERALL: aspect-free importance of R to M
@@ -26,7 +30,7 @@ GRADES = ["E", "H", "M", "L", "N", "NA"]
 GRADE_VALUES = {"N": 0, "L": 1, "M": 2, "H": 3, "E": 4, "NA": None}
 
 SYSTEM_PROMPT = """\
-You are an expert annotator of computer science papers. You judge how a cited
+You are an expert annotator of scientific papers. You judge how a cited
 paper (R) relates to a citing paper (M), using only their titles and abstracts.
 Shared words are not evidence: a link must concern what the papers do, address
 or find. Reply with a single JSON object and nothing else.
@@ -37,10 +41,14 @@ M is the citing paper. R is a paper that M cites.
 For each aspect, judge what R contributes to M on that aspect.
 
 ASPECTS
-  TASK        = the problem M solves (not the research area).
-  METHOD      = how M solves it: model, algorithm, mechanism, training setup.
-                Datasets and benchmarks M uses also count as METHOD.
-  RESULT      = what M reports finding (performance, comparisons, findings).
+  TASK        = the problem M solves or the question it studies (not the
+                research area).
+  METHOD      = how M does it: model, algorithm, mechanism, training setup,
+                derivation or proof technique, calculational scheme,
+                experimental or observational setup, instrument.
+                Datasets, benchmarks and codes M uses also count as METHOD.
+  RESULT      = what M reports: performance, measurements, computed
+                quantities, theorems or bounds, comparisons, findings.
   POSITIONING = the limitation, gap or motivation M states.
 
 FOR EACH ASPECT, FOLLOW THESE STEPS IN ORDER
@@ -51,14 +59,16 @@ FOR EACH ASPECT, FOLLOW THESE STEPS IN ORDER
   Step 2. Both mention it. Are they related?
           Not related at all                         -> N
           Same broad area, or a generic tool only    -> L
-          (e.g. both use CNNs, RNNs, an optimiser)
+          (e.g. both use CNNs or an optimiser; both do one-loop
+          calculations or use a standard numerical package)
   Step 3. There is a specific link. Choose the highest grade that fits:
           E = M builds on R: M uses, extends, modifies or replaces R's method;
-              M evaluates on a dataset that R INTRODUCES; R states the exact
-              gap that M fixes. Both papers merely using the same dataset or
-              benchmark is never E.
-              E needs words in M's ABSTRACT that refer to R's method, name R's
-              dataset, or state R's gap. "M could use R", "R is useful for M"
+              M evaluates on a dataset that R INTRODUCES; M's result confirms,
+              corrects or contradicts R's result; R states the exact gap that
+              M fixes. Both papers merely using the same dataset or benchmark
+              is never E.
+              E needs words in M's ABSTRACT that refer to R's method or
+              result, name R's dataset, or state R's gap. "M could use R", "R is useful for M"
               or "R is related to M" is never E. Without such words: at most H.
           H = R is a direct counterpart: same specific problem; competing or
               very similar mechanism; results on the same benchmark (H on
@@ -67,7 +77,8 @@ FOR EACH ASPECT, FOLLOW THESE STEPS IN ORDER
               related finding or limitation.
 
 RULES
-  - Use only the two abstracts. Shared words are not evidence.
+  - Use only the two abstracts. Shared words are not evidence: technical
+    terms ("attention", "one-loop", "amplitude") recur across a whole field.
   - Grade each aspect on its own. One link belongs to one aspect; do not
     raise the other aspects because of it.
   - Most cited papers are L or N on most aspects. In a typical reference
@@ -254,18 +265,136 @@ _EXAMPLES = [
 ]
 
 
+# --- Physics examples (hep-ph) ---------------------------------------------
+# Citing papers 0709.2332 and 0802.0313; exclude them from the dataset.
+# Neither M abstract states a gap, so POSITIONING is NA in all of them; the
+# physics set therefore also carries the CS joint-CTC example, which shows a
+# POSITIONING grade.
+
+_EX_P1 = ("A new method for the numerical evaluation of one-loop amplitudes",
+    "We recently presented a new method for the evaluation of one-loop amplitude "
+    "of arbitrary scattering processes, in which the reduction to scalar "
+    "integrals is performed at the integrand level. In this talk, we review the "
+    "main features of the method and briefly summarize the results of the first "
+    "calculations performed using it.")
+
+_EX_P2 = ("Comments on \"Gauge Fields and Unparticles\"",
+    "The derivation of Feynman rules for unparticles carrying standard model "
+    "quantum numbers is discussed. In particular, this note demonstrates that an "
+    "application of Mandelstam's approach to constructing a gauge-invariant "
+    "action reproduces for unparticles the vertices one obtains through the "
+    "usual minimal coupling scheme; other non-trivial requirements are satisfied "
+    "as well. This approach is compared to an alternative method 0801.0892 that "
+    "has recently been constructed by A. L. Licht.")
+
+_PHYSICS_EXAMPLES = [
+    ("M reviews the method R introduced: METHOD E; NA where an abstract lacks the aspect",
+     _EX_P1,
+     "Reducing full one-loop amplitudes to scalar integrals at the integrand level",
+     "We show how to extract the coefficients of the 4-, 3-, 2- and 1-point "
+     "one-loop scalar integrals from the full one-loop amplitude of arbitrary "
+     "scattering processes. In a similar fashion, also the rational terms can be "
+     "derived. Basically no information on the analytical structure of the "
+     "amplitude is required, making our method appealing for an efficient "
+     "numerical implementation",
+     {"TASK": ("Both evaluate one-loop amplitudes of arbitrary scattering processes via scalar integrals.", "H"),
+      "METHOD": ("M's abstract describes R's method: reduction to scalar integrals at the integrand level.", "E"),
+      "RESULT": ("R's abstract reports no outcome, only the method, so this aspect is missing.", "NA"),
+      "POSITIONING": ("M's abstract states no limitation or gap.", "NA"),
+      "OVERALL": ("R presents the method that M reviews.", "E")}),
+
+    ("Competing technique for part of M's problem: H, not E",
+     _EX_P1,
+     "Reduction of one-loop tensor 5-point integrals",
+     "A new method for the reduction of one-loop tensor 5-point integrals to "
+     "related 4-point integrals is proposed. In contrast to the usual "
+     "Passarino-Veltman reduction and other methods used in the literature, this "
+     "reduction avoids the occurrence of inverse Gram determinants, which "
+     "potentially cause severe numerical instabilities in practical calculations. "
+     "Explicit results for the 5-point tensor coefficients are presented up to "
+     "rank 4. The expressions for the reduction of the relevant 1-, 2-, 3-, and "
+     "4-point tensor coefficients to scalar integrals are also included; apart "
+     "from these standard integrals no other integrals are needed.",
+     {"TASK": ("R reduces 5-point tensor integrals, one sub-problem of M's one-loop amplitude evaluation.", "M"),
+      "METHOD": ("R offers a competing reduction scheme, not M's integrand-level method.", "H"),
+      "RESULT": ("R gives tensor coefficient formulas; M summarizes first calculations; nothing shared.", "L"),
+      "POSITIONING": ("M's abstract states no limitation or gap.", "NA"),
+      "OVERALL": ("A competing reduction technique for part of M's problem.", "M")}),
+
+    ("Same field, shared jargon, no specific link: L",
+     _EX_P1,
+     "The gamma gamma to gamma gamma process in the Standard and SUSY models at high energies",
+     "We study the helicity amplitudes of the process gamma gamma -> gamma gamma "
+     "at high energy, which in the standard and SUSY models first arise at the "
+     "one-loop order. In the standard model (SM), the diagrams involve W and "
+     "charged quark and lepton loops, while in SUSY we also have contributions "
+     "from chargino, charged sfermion and Higgs loop diagrams. The SUSY "
+     "contributions are most important in the region above the threshold for "
+     "producing the supersymmetric partners; since there, they interfere most "
+     "effectively with the primarily imaginary SM amplitudes. Simple expressions "
+     "for the relevant 1-loop functions are given, which provide a direct "
+     "overview of the behaviour of the helicity amplitudes in the whole parameter "
+     "space at high energies. The various characteristics of a large set of "
+     "observables are studied in detail.",
+     {"TASK": ("R studies one process in SM and SUSY; M develops a general evaluation method.", "L"),
+      "METHOD": ("R uses standard one-loop diagram calculations, not tied to M's integrand-level reduction.", "L"),
+      "RESULT": ("Both report one-loop amplitude results, but M's abstract names no shared process.", "L"),
+      "POSITIONING": ("M's abstract states no limitation or gap.", "NA"),
+      "OVERALL": ("A one-loop calculation in the same area, with no stated link to M's method.", "L")}),
+
+    ("M names R and contradicts its result: RESULT E",
+     _EX_P2,
+     "Gauge Fields and Unparticles",
+     "We show that a rigorous path integral method of introducing gauge fields in "
+     "the UnParticle lagrangian leads to somewhat different and more complicated "
+     "vertexes than those currently used.",
+     {"TASK": ("Both derive how gauge fields couple to unparticles, i.e. their Feynman rules.", "H"),
+      "METHOD": ("M compares its gauge-invariant action approach with R's path-integral method, which M names.", "H"),
+      "RESULT": ("M finds the usual minimal-coupling vertices, against R's different vertices; M names R.", "E"),
+      "POSITIONING": ("M's abstract states no limitation or gap.", "NA"),
+      "OVERALL": ("M is a direct comment on R and compares against it.", "E")}),
+
+    ("Foundational concept: overall M while most aspects are low",
+     _EX_P2,
+     "Unparticle Physics",
+     "I discuss some simple aspects of the low-energy physics of a nontrivial "
+     "scale invariant sector of an effective field theory -- physics that cannot "
+     "be described in terms of particles. I argue that it is important to take "
+     "seriously the possibility that the unparticle stuff described by such a "
+     "theory might actually exist in our world. I suggest a scenario in which "
+     "some details of the production of unparticle stuff can be calculated. I "
+     "find that in the appropriate low energy limit, unparticle stuff with scale "
+     "dimension d_U looks like a non-integral number d_U of invisible particles. "
+     "Thus dramatic evidence for a nontrivial scale invariant sector could show "
+     "up experimentally in missing energy distributions.",
+     {"TASK": ("R introduces unparticles; M studies one sub-problem, Feynman rules for charged unparticles.", "M"),
+      "METHOD": ("R uses general effective field theory arguments; M uses Mandelstam's gauge-invariant action.", "L"),
+      "RESULT": ("R predicts missing-energy signatures; M derives vertex functions.", "N"),
+      "POSITIONING": ("M's abstract states no limitation or gap.", "NA"),
+      "OVERALL": ("R introduces the concept M studies, but shares no specific method or result.", "M")}),
+]
+
+EXAMPLE_SETS = {
+    # Default when the field is unknown: all 5 CS examples + 4 physics examples
+    # (the physics "competing technique" one is left out; CS example 5 covers it).
+    "mixed": _EXAMPLES + [_PHYSICS_EXAMPLES[i] for i in (0, 2, 3, 4)],
+    "cs": _EXAMPLES,
+    "physics": _PHYSICS_EXAMPLES + [_EXAMPLES[4]],   # + joint CTC: shows POSITIONING H
+}
+
+
 def _render_answer(ans: dict) -> str:
     lines = [f'  "{k}": {{"reason": {json.dumps(r)}, "grade": "{g}"}}'
              for k, (r, g) in ans.items()]
     return "{\n" + ",\n".join(lines) + "\n}"
 
 
-def _render_examples() -> str:
+def _render_examples(examples: list) -> str:
     parts = ["WORKED EXAMPLES",
              "These examples were chosen to show every grade, so they contain more",
              "high grades than a real reference list. Do not copy their grades;",
              "judge each new pair from its own abstracts.", ""]
-    for i, (label, (mt, ma), rt, ra, ans) in enumerate(_EXAMPLES, 1):
+    for i, (label, (mt, ma), rt, ra, ans) in enumerate(examples, 1):
         parts += [f"--- Example {i}: {label} ---",
                   _paper_block("M — citing paper", mt, ma),
                   _paper_block("R — cited paper", rt, ra),
@@ -273,15 +402,35 @@ def _render_examples() -> str:
     return "\n".join(parts)
 
 
-EXAMPLES_BLOCK = _render_examples()
+EXAMPLE_BLOCKS = {field: _render_examples(ex) for field, ex in EXAMPLE_SETS.items()}
+FIELDS = tuple(EXAMPLE_SETS)
+
+# Domain labels written by notebooks/qwen_domain_classification.ipynb -> example set.
+# Fields with no examples of their own (maths, biology, finance, economics) and
+# unknown / unclassified papers get "mixed".
+DOMAIN_TO_FIELD = {
+    "Computer Science": "cs",
+    "Electrical Engineering and Systems Science": "cs",
+    "Statistics": "cs",
+    "Physics": "physics",
+}
+
+
+def field_for_domain(domain: str | None) -> str:
+    """Example set for a paper's domain label; "mixed" when unknown."""
+    return DOMAIN_TO_FIELD.get(domain or "", "mixed")
 # Citing papers used in the examples: exclude them from the dataset.
-EXAMPLE_M_IDS = {"1703.08885", "1705.08091"}
+EXAMPLE_M_IDS = {"1703.08885", "1705.08091", "0709.2332", "0802.0313"}
 
 
 def build_prompt(m_title: str, m_abstract: str,
-                 r_title: str, r_abstract: str) -> str:
+                 r_title: str, r_abstract: str, field: str = "mixed") -> str:
+    """field selects the worked examples: "mixed" (default, no field needed),
+    "cs" or "physics"."""
+    if field not in EXAMPLE_BLOCKS:
+        raise ValueError(f"unknown field {field!r}; expected one of {FIELDS}")
     return _USER_TEMPLATE.substitute(
-        examples=EXAMPLES_BLOCK,
+        examples=EXAMPLE_BLOCKS[field],
         m_block=_paper_block("M — citing paper", m_title, m_abstract),
         r_block=_paper_block("R — cited paper", r_title, r_abstract),
     )
