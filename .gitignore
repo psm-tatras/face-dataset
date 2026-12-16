@@ -1,0 +1,6 @@
+.env
+outputs/cache/
+.ipynb_checkpoints/
+__pycache__/
+.csv
+.jsonl

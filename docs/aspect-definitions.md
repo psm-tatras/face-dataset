@@ -201,6 +201,24 @@ support, the grader keeps the allowed grade but sets `relation_doubt = true`
 for that aspect and explains why. Any such flag marks the pair for review of
 its primary relation.
 
+Precedence: an aspect's own criteria and boundary rules (§3) always win over
+the primary relation. The relation can only hold a grade down, never raise
+it. Example: USES on an unnamed dataset still cannot give METHOD/DATA E.
+
+Relation mismatch: the opposite check, done by the pipeline after grading.
+Each relation implies a minimum grade on the aspect it points to:
+
+| Relation | Minimum on its aspect |
+|---|---|
+| USES, EXTENDS, REPLACES | E (METHOD) |
+| COMPETES | H (its `primary_aspect`) |
+| ANALOGOUS | H (METHOD) |
+| COMPARES | H (RESULT) |
+| MOTIVATES | H (POSITIONING) |
+
+A lower grade adds the flag `relation_mismatch`, and an N/A on that aspect
+adds `relation_target_na`. Both mark the pair for review.
+
 ---
 
 ## 5. Overall relevance (aspect-free)
@@ -237,10 +255,12 @@ otherwise `null`.
 `relation_doubt` is the grader's per-aspect flag (always `false` for an
 aspect that was N/A before grading, since no grading call is made).
 `needs_review` is set by the pipeline: `true` if any aspect has
-`relation_doubt = true`.
+`relation_doubt = true`, a cap was violated, or the grades contradict the
+primary relation (`relation_mismatch`, `relation_target_na`; see §4).
 
 Evidence is a short quoted span from R's abstract (and M's, where needed) for
-every grade of M or above. The pipeline checks every quoted span against the
+every grade of M or above. Each evidence field holds exactly one span; quotes
+joined with ";" or "|" fail the span check. The pipeline checks every quoted span against the
 abstract it claims to quote, ignoring case, whitespace and curly vs straight
 quotes. A span shortened with "..." passes if every piece has at least three
 words and occurs in the abstract, in order.

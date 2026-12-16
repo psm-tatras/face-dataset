@@ -1,269 +1,93 @@
 """
-FACET — LLM annotator prompts (prototype, CS papers).
+FACET — LLM annotator prompt (prototype, CS papers). Simple version.
 
-Source of truth for definitions: docs/aspect-definitions.md (v0.1).
+One call per (M, R) pair. The model reads both abstracts and grades every
+aspect, or returns NA when the aspect is not stated in M's or R's abstract.
 
-Annotation runs in three stages, so that no single generation grades
-several aspects at once (avoids the halo effect seen in the pilot):
+Output:
+  {"TASK":        {"grade": "H",  "reason": "..."},
+   "METHOD":      {"grade": "E",  "reason": "..."},
+   "RESULT":      {"grade": "NA", "reason": "..."},
+   "POSITIONING": {"grade": "L",  "reason": "..."},
+   "OVERALL":     {"grade": "M",  "reason": "..."}}
 
-  Stage A  extract   — once per paper (each M and each R):
-                       is each aspect stated in the abstract? quote the span.
-  Stage B  relation  — once per (M, R) pair:
-                       single primary relation (+ primary aspect when the
-                       relation is COMPETES) + aspect-free overall grade.
-  Stage C  aspect    — once per (M, R, aspect), only if the aspect is present
-                       in BOTH abstracts (otherwise the grade is N/A and no
-                       call is made): grade E/H/M/L/N with quoted evidence.
-                       The model may answer N/A if Stage A extracted the
-                       aspect wrongly; the pipeline stores N/A and logs it.
-
-This file builds prompt strings and provides small pure helpers for checking
-model output (grade parsing, verbatim-span checks). It makes no model calls.
-The prompts contain no worked examples (zero-shot).
+This file only builds the prompt and parses the reply. It makes no model calls.
 """
 
+import json
 import re
 from string import Template
 
-PROMPT_VERSION = "v0.1"
+PROMPT_VERSION = "v1.3-fewshot"
 
 ASPECTS = ["TASK", "METHOD", "RESULT", "POSITIONING"]
-# N/A is not a grade: the pipeline assigns it when Stage A finds the aspect
-# missing, and Stage C may return it to correct Stage A (see is_na()).
-GRADES = ["E", "H", "M", "L", "N"]
-GRADE_VALUES = {"N": 0, "L": 1, "M": 2, "H": 3, "E": 4}
-
-_GRADE_RE = re.compile(r"^\s*([EHMLN])\s*([+\-−]?)\s*$")
-
-
-def is_na(grade: str) -> bool:
-    """True if the model returned N/A (allowed in Stage C only)."""
-    return (grade or "").strip().upper() in ("N/A", "NA")
-
-
-def parse_grade(grade: str) -> tuple[str, str]:
-    """Split a model grade such as "H-" into (base, modifier).
-
-    The modifier is "+", "-" or "" (a Unicode minus is normalised to "-").
-    Raises ValueError for anything that is not a valid E/H/M/L/N grade;
-    check is_na() first for Stage C output.
-    Use GRADE_VALUES[base] for the numeric value; the modifier only records
-    the annotator's hesitation and does not change the value.
-    """
-    m = _GRADE_RE.match(grade or "")
-    if not m:
-        raise ValueError(f"invalid grade: {grade!r}")
-    base, mod = m.groups()
-    return base, "-" if mod == "−" else mod
-
-
-_QUOTE_MAP = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'",
-                            "\u2019": "'", "\u2032": "'", "\u2033": '"'})
-_ELLIPSIS_RE = re.compile(r"\s*(?:\u2026|\.\.\.)\s*")
-# Each piece of a span elided with "..." must have at least this many words,
-# so that fragments like "We ... a" cannot pass on almost any abstract.
-MIN_ELIDED_PIECE_WORDS = 3
-
-
-def _normalise(text: str) -> str:
-    """Lower-case, straight quotes, single spaces."""
-    return " ".join(text.translate(_QUOTE_MAP).lower().split())
-
-
-def span_in_text(span: str, text: str) -> bool:
-    """True if `span` occurs in `text`, ignoring case, whitespace and
-    curly vs straight quotes. A span elided with "..." or "\u2026" passes if
-    every non-empty piece occurs in `text`, in order, and each piece has at
-    least MIN_ELIDED_PIECE_WORDS words. Quote marks the model wraps around
-    the whole span are ignored. An empty span never passes.
-
-    Use this to verify every quoted span the model returns against the
-    abstract it claims to quote.
-    """
-    s = _normalise(span).strip('"\'')
-    t = _normalise(text)
-    if not any(c.isalnum() for c in s):  # empty, or only "..." / punctuation
-        return False
-    if s in t:  # exact match, including abstracts that contain "..."
-        return True
-    pieces = [x.strip() for x in _ELLIPSIS_RE.split(s) if x.strip()]
-    if len(pieces) < 2:
-        return False
-    if any(len(p.split()) < MIN_ELIDED_PIECE_WORDS for p in pieces):
-        return False
-    pos = 0
-    for piece in pieces:
-        idx = t.find(piece, pos)
-        if idx < 0:
-            return False
-        pos = idx + len(piece)
-    return True
-
-
-def unverified_spans(spans: list[str], text: str) -> list[str]:
-    """Return the spans that fail span_in_text() against `text`."""
-    return [s for s in spans if not span_in_text(s, text)]
-
-# ---------------------------------------------------------------------------
-# Shared text blocks
-# ---------------------------------------------------------------------------
+KEYS = ASPECTS + ["OVERALL"]          # OVERALL: aspect-free importance of R to M
+GRADES = ["E", "H", "M", "L", "N", "NA"]
+GRADE_VALUES = {"N": 0, "L": 1, "M": 2, "H": 3, "E": 4, "NA": None}
 
 SYSTEM_PROMPT = """\
-You are an expert annotator of scientific papers in computer science.
-You judge how a cited paper (R) relates to a citing paper (M).
-
-Rules you always follow:
-1. Use ONLY the titles and abstracts given. Do not use anything you know about
-   these papers from elsewhere (full text, authors, later impact). If you notice
-   that outside knowledge influenced you, say so in "outside_knowledge".
-2. Shared words are not evidence. Two abstracts both using a term such as
-   "attention", "alignment" or "community" does not establish a link. A link
-   must concern what the papers do, address, or find.
-3. Every claim you make must be backed by a short span quoted verbatim from
-   the abstracts.
-4. High grades are rare. Most cited papers are general background.
-5. Reply with a single JSON object and nothing else.
+You are an expert annotator of computer science papers. You judge how a cited
+paper (R) relates to a citing paper (M), using only their titles and abstracts.
+Shared words are not evidence: a link must concern what the papers do, address
+or find. Reply with a single JSON object and nothing else.
 """
 
-GRADE_SCALE = """\
-Grade scale:
-  E (Essential) — M directly depends on R for this aspect: uses, extends,
-                  replaces, or adopts it. Rare.
-  H (High)      — R is directly comparable to M on this aspect, or R explicitly
-                  states/addresses the same specific point.
-  M (Medium)    — an indirect but real link: related variant, same sub-problem
-                  from another angle, complementary finding.
-  L (Low)       — same broad area only; the connection is generic.
-  N (None)      — both abstracts state this aspect, but they are unrelated.
-You may add "+" or "-" to a grade (e.g. "H-") if you hesitate between two
-adjacent levels.
-Where an aspect's own grade criteria differ from this general scale, the
-aspect criteria take precedence.
-"""
+_USER_TEMPLATE = Template("""\
+M is the citing paper. R is a paper that M cites.
+For each aspect, judge what R contributes to M on that aspect.
 
-ASPECT_DEFS = {
-    "TASK": {
-        "what": "The specific problem the paper sets out to solve "
-                "(input -> output, setting, constraints). Not the research area.",
-        "present_if": "The abstract states what problem is addressed.",
-        "criteria": """\
-  E — M explicitly takes on R's problem formulation (e.g. "we address the task
-      introduced in R"). Rare from abstracts.
-  H — Same specific problem and setting.
-  M — Same problem in a different setting, or a sub-/super-problem.
-  L — Same research area, different problem.
-  N — Different problem altogether.""",
-        "rules": """\
-  - Same area is not same task. "Both are NLP" is L at most.
-  - Properties of a solution (fast, scalable, online) are not TASK unless M
-    states them as the problem itself; they belong to METHOD or RESULT.""",
-    },
-    "METHOD": {
-        "what": "How the paper solves the problem: model, algorithm, mechanism, "
-                "training setup, analysis technique. Datasets, benchmarks and "
-                "evaluation resources are also METHOD, with sublabel DATA.",
-        "present_if": "The abstract describes the technique or resource used, "
-                      "at least at the level of its mechanism.",
-        "criteria": """\
-  E — M uses, extends, or replaces R's method; or M evaluates on R's
-      dataset/benchmark (sublabel DATA).
-  H — R proposes a directly competing mechanism for the same purpose, or an
-      analogous mechanism that plays the same role in M's approach even
-      though R applies it to a different task (same idea, different
-      realisation).
-  M — Related technique family, or a similar mechanism that plays a different
-      role than in M.
-  L — Generic shared building block (e.g. both use RNNs, both use an optimiser).
-  N — Unrelated techniques.""",
-        "rules": """\
-  - Ubiquitous tools (optimisers, dropout, a generic encoder-decoder) are L or N
-    unless M's abstract names them as central.
-  - If M's abstract does not name the dataset it uses, R's dataset cannot be
-    graded E from the abstract alone.
-  - Set "sublabel" to "DATA" when the link is a dataset/benchmark/resource,
-    otherwise null.""",
-    },
-    "RESULT": {
-        "what": "What the paper reports finding: performance claims, comparisons, "
-                "empirical or theoretical results.",
-        "present_if": "The abstract reports an outcome (numbers, comparisons, "
-                      "qualitative findings, proofs).",
-        "criteria": """\
-  E — M's result is defined relative to R's result (M reproduces, refutes, or
-      explicitly beats R's reported result).
-  H — R reports results on the same benchmark/metric as M, so the outcomes are
-      directly comparable.
-  M — Comparable outcome on a related benchmark, or a finding that complements
-      M's.
-  L — Results in the same area, not comparable.
-  N — Unrelated findings.""",
-        "rules": """\
-  - Complementary results score at most M.
-  - A survey or comparison paper can be M if it reports which methods perform
-    best on the same kind of data M evaluates on.""",
-    },
-    "POSITIONING": {
-        "what": "Why the paper is needed: the limitation, gap, or open problem it "
-                "states, and what it positions itself against.",
-        "present_if": "The abstract states a limitation of existing work, a gap, "
-                      "or a motivation. A plain description of the contribution "
-                      "is not enough.",
-        "criteria": """\
-  E — R's abstract states the exact limitation M is built to fix, and M's
-      framing follows it. Rare.
-  H — R's abstract explicitly states or demonstrates the same specific
-      limitation, or explicitly addresses the same gap.
-  M — R exhibits the limitation without stating it (R is the kind of approach
-      M criticises), or R states a related but different limitation.
-  L — R mentions a generic difficulty of the area.
-  N — No bearing on M's motivation.""",
-        "rules": """\
-  - Being the target of M's criticism is normally captured by METHOD
-    (REPLACES / COMPETES). That alone gives POSITIONING M at most; H needs R's
-    own abstract to state the limitation.""",
-    },
+ASPECTS
+  TASK        = the problem M solves (not the research area).
+  METHOD      = how M solves it: model, algorithm, mechanism, training setup.
+                Datasets and benchmarks M uses also count as METHOD.
+  RESULT      = what M reports finding (performance, comparisons, findings).
+  POSITIONING = the limitation, gap or motivation M states.
+
+FOR EACH ASPECT, FOLLOW THESE STEPS IN ORDER
+  Step 1. Does M's abstract mention this aspect? Does R's abstract mention it?
+          If either one does not mention it at all, the grade is NA. Stop.
+          NA means MISSING, not unrelated. Every abstract states a TASK, so
+          TASK is almost never NA.
+  Step 2. Both mention it. Are they related?
+          Not related at all                         -> N
+          Same broad area, or a generic tool only    -> L
+          (e.g. both use CNNs, RNNs, an optimiser)
+  Step 3. There is a specific link. Choose the highest grade that fits:
+          E = M builds on R: M uses, extends, modifies or replaces R's method;
+              M evaluates on R's dataset; R states the exact gap that M fixes.
+              E needs words in M's ABSTRACT that refer to R's method, name R's
+              dataset, or state R's gap. "M could use R", "R is useful for M"
+              or "R is related to M" is never E. Without such words: at most H.
+          H = R is a direct counterpart: same specific problem; competing or
+              very similar mechanism; results on the same benchmark; R states
+              the same limitation.
+          M = a real but indirect link: related technique, sub-problem,
+              related finding or limitation.
+
+RULES
+  - Use only the two abstracts. Shared words are not evidence.
+  - Grade each aspect on its own. One link belongs to one aspect; do not
+    raise the other aspects because of it.
+  - Most cited papers are L or N on most aspects. In a typical reference
+    list only one or two papers deserve E on any aspect, and only a few H.
+  - OVERALL = how important R is to M as a whole (never NA).
+  - Write the reason first, then the grade. Reason: one sentence, at most
+    20 words, naming the link or the lack of one.
+
+$examples
+NOW GRADE THIS PAIR
+
+$m_block
+$r_block
+Reply with JSON exactly in this form:
+{
+  "TASK":        {"reason": "...", "grade": "E|H|M|L|N|NA"},
+  "METHOD":      {"reason": "...", "grade": "E|H|M|L|N|NA"},
+  "RESULT":      {"reason": "...", "grade": "E|H|M|L|N|NA"},
+  "POSITIONING": {"reason": "...", "grade": "E|H|M|L|N|NA"},
+  "OVERALL":     {"reason": "...", "grade": "E|H|M|L|N"}
 }
-
-# name -> (description, aspects it points to, grade cap on those aspects or None)
-# COMPETES points to TASK or METHOD: Stage B picks one as "primary_aspect".
-# BACKGROUND points to no aspect: every aspect is at most L by default (its
-# cap below), and at most BACKGROUND_HARD_CAP with a separate quoted span.
-# Evidence for H/E means the primary relation was wrong: Stage C then sets
-# "relation_doubt" (as it does whenever a relation rule holds a grade down),
-# and the pipeline flags the pair for review.
-BACKGROUND_HARD_CAP = "M"
-
-RELATIONS = {
-    "USES": ("M uses R's method, tool or data", ("METHOD",), None),
-    "EXTENDS": ("M builds on and extends R", ("METHOD",), None),
-    "REPLACES": ("M proposes an alternative to R's approach", ("METHOD",), None),
-    "COMPETES": ("R solves the same task differently", ("TASK", "METHOD"), None),
-    "ANALOGOUS": ("R has an analogous mechanism for a different task", ("METHOD",), None),
-    "COMPARES": ("R's results are directly comparable to M's", ("RESULT",), None),
-    "MOTIVATES": ("R states the gap or limitation M addresses", ("POSITIONING",), None),
-    "COMPLEMENTS": ("R's findings complement M's", ("RESULT",), "M"),
-    "BACKGROUND": ("General context only", (), "L"),  # default L; hard cap below
-}
-
-
-def _relation_target(name: str) -> str:
-    _, aspects, cap = RELATIONS[name]
-    if not aspects:
-        return (f"no aspect; every aspect at most {cap} by default, "
-                f"{BACKGROUND_HARD_CAP} with separate evidence")
-    target = " or ".join(aspects)
-    if len(aspects) > 1:
-        target += "; pick the stronger one as primary aspect"
-    if cap:
-        target += f", at most {cap}"
-    return target
-
-
-def _relations_table() -> str:
-    return "\n".join(
-        f"  {name:<12} — {desc} (points to: {_relation_target(name)})"
-        for name, (desc, _, _) in RELATIONS.items()
-    )
+""")
 
 
 def _paper_block(label: str, title: str, abstract: str) -> str:
@@ -271,207 +95,223 @@ def _paper_block(label: str, title: str, abstract: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Stage A — aspect extraction (one call per paper)
+# Worked examples (few-shot)
+#
+# Taken from two citing papers that must NOT appear in the dataset or in any
+# evaluation: 1703.08885 (QA from unstructured text) and 1705.08091 (local
+# monotonic attention). Grades are hand-set anchors; review before use.
+# Grade mix across the 5 examples: E1 H6 M3 L4 N5 NA1 (plus OVERALL).
 # ---------------------------------------------------------------------------
 
-_EXTRACT_TEMPLATE = Template("""\
-Read the abstract below and decide, for each aspect, whether the abstract
-states it. If it does, quote the shortest span(s) that state it, verbatim.
-Do not paraphrase and do not infer aspects the abstract does not state.
+_EX_M1 = ("Question Answering from Unstructured Text by Retrieval and Comprehension",
+    "Open domain Question Answering (QA) systems must interact with external "
+    "knowledge sources, such as web pages, to find relevant information. "
+    "Information sources like Wikipedia, however, are not well structured and "
+    "difficult to utilize in comparison with Knowledge Bases (KBs). In this work "
+    "we present a two-step approach to question answering from unstructured "
+    "text, consisting of a retrieval step and a comprehension step. For "
+    "comprehension, we present an RNN based attention model with a novel "
+    "mixture mechanism for selecting answers from either retrieved articles or "
+    "a fixed vocabulary. For retrieval we introduce a hand-crafted model and a "
+    "neural model for ranking relevant articles. We achieve state-of-the-art "
+    "performance on WikiMovies dataset, reducing the error by 40%. Our "
+    "experimental results further demonstrate the importance of each of the "
+    "introduced components.")
 
-Aspects:
-$aspect_list
+_EX_M2 = ("Local Monotonic Attention Mechanism for End-to-End Speech and Language Processing",
+    "Recently, encoder-decoder neural networks have shown impressive performance "
+    "on many sequence-related tasks. The architecture commonly uses an "
+    "attentional mechanism which allows the model to learn alignments between "
+    "the source and the target sequence. Most attentional mechanisms used today "
+    "is based on a global attention property which requires a computation of a "
+    "weighted summarization of the whole input sequence generated by encoder "
+    "states. However, it is computationally expensive and often produces "
+    "misalignment on the longer input sequence. Furthermore, it does not fit "
+    "with monotonous or left-to-right nature in several tasks, such as automatic "
+    "speech recognition (ASR), grapheme-to-phoneme (G2P), etc. In this paper, we "
+    "propose a novel attention mechanism that has local and monotonic "
+    "properties. Various ways to control those properties are also explored. "
+    "Experimental results on ASR, G2P and machine translation between two "
+    "languages with similar sentence structures, demonstrate that the proposed "
+    "encoder-decoder model with local monotonic attention could achieve "
+    "significant performance improvements and reduce the computational "
+    "complexity in comparison with the one that used the standard global "
+    "attention architecture.")
 
-$paper
-Reply with JSON exactly in this form:
-{
-  "TASK":        {"present": true|false, "spans": ["..."]},
-  "METHOD":      {"present": true|false, "spans": ["..."], "sublabel_data_spans": ["..."]},
-  "RESULT":      {"present": true|false, "spans": ["..."]},
-  "POSITIONING": {"present": true|false, "spans": ["..."]}
-}
-"sublabel_data_spans" lists spans naming datasets, benchmarks or resources
-(empty list if none). Use an empty "spans" list when "present" is false.
-""")
+# (label, M, R title, R abstract, answer)
+_EXAMPLES = [
+    ("Core reference: R introduces the dataset M names, and states M's gap",
+     _EX_M1,
+     "Key-Value Memory Networks for Directly Reading Documents",
+     "Directly reading documents and being able to answer questions from them is "
+     "an unsolved challenge. To avoid its inherent difficulty, question answering "
+     "(QA) has been directed towards using Knowledge Bases (KBs) instead, which has "
+     "proven effective. Unfortunately KBs often suffer from being too restrictive, "
+     "as the schema cannot support certain types of answers, and too sparse, e.g. "
+     "Wikipedia contains much more information than Freebase. In this work we "
+     "introduce a new method, Key-Value Memory Networks, that makes reading "
+     "documents more viable by utilizing different encodings in the addressing and "
+     "output stages of the memory read operation. To compare using KBs, information "
+     "extraction or Wikipedia documents directly in a single framework we construct "
+     "an analysis tool, WikiMovies, a QA dataset that contains raw text alongside a "
+     "preprocessed KB, in the domain of movies. Our method reduces the gap between "
+     "all three settings. It also achieves state-of-the-art results on the existing "
+     "WikiQA benchmark.",
+     {"TASK": ("Both answer questions by reading documents such as Wikipedia instead of a knowledge base.", "H"),
+      "METHOD": ("M evaluates on WikiMovies, the dataset R introduces, and M's abstract names it.", "E"),
+      "RESULT": ("Both report results on WikiMovies, so the outcomes are directly comparable.", "H"),
+      "POSITIONING": ("R states M's gap: knowledge bases are restrictive and reading documents directly is hard.", "H"),
+      "OVERALL": ("R introduced M's benchmark and states the problem M addresses.", "E")}),
+
+    ("Topically distant, but an analogous mechanism: high on METHOD only",
+     _EX_M1,
+     "Pointer Sentinel Mixture Models",
+     "Recent neural network sequence models with softmax classifiers have achieved "
+     "their best language modeling performance only with very large hidden states "
+     "and large vocabularies. Even then they struggle to predict rare or unseen "
+     "words even if the context makes the prediction unambiguous. We introduce the "
+     "pointer sentinel mixture architecture for neural sequence models which has "
+     "the ability to either reproduce a word from the recent context or produce a "
+     "word from a standard softmax classifier. Our pointer sentinel-LSTM model "
+     "achieves state of the art language modeling performance on the Penn Treebank "
+     "(70.9 perplexity) while using far fewer parameters than a standard softmax "
+     "LSTM. In order to evaluate how well language models can exploit longer "
+     "contexts and deal with more realistic vocabularies and larger corpora we also "
+     "introduce the freely available WikiText corpus.",
+     {"TASK": ("R does language modelling, M does question answering; only the broad NLP area is shared.", "L"),
+      "METHOD": ("R mixes copying from context with a vocabulary softmax, the same role as M's answer mixture.", "H"),
+      "RESULT": ("R reports Penn Treebank perplexity; M reports QA accuracy on WikiMovies.", "N"),
+      "POSITIONING": ("R targets rare words in softmax models; M targets unstructured text versus knowledge bases.", "N"),
+      "OVERALL": ("An analogous mechanism for M's answer selection, from a different task.", "M")}),
+
+    ("Topically close, but only background: low despite shared words",
+     _EX_M1,
+     "SQuAD: 100,000+ Questions for Machine Comprehension of Text",
+     "We present the Stanford Question Answering Dataset (SQuAD), a new reading "
+     "comprehension dataset consisting of 100,000+ questions posed by crowdworkers "
+     "on a set of Wikipedia articles, where the answer to each question is a "
+     "segment of text from the corresponding reading passage. We analyze the "
+     "dataset to understand the types of reasoning required to answer the "
+     "questions, leaning heavily on dependency and constituency trees. We build a "
+     "strong logistic regression model, which achieves an F1 score of 51.0%, a "
+     "significant improvement over a simple baseline (20%). However, human "
+     "performance (86.8%) is much higher, indicating that the dataset presents a "
+     "good challenge problem for future research.",
+     {"TASK": ("R's passage reading comprehension is M's comprehension step, without retrieval.", "M"),
+      "METHOD": ("R offers a dataset and a logistic regression baseline that M's abstract never mentions.", "L"),
+      "RESULT": ("Both report QA accuracy, but on different datasets.", "L"),
+      "POSITIONING": ("R motivates a harder comprehension benchmark; M's gap is unstructured sources versus KBs.", "N"),
+      "OVERALL": ("A related QA dataset that M's abstract neither uses nor compares against.", "L")}),
+
+    ("Generic tool: L or N, and NA where R states no gap",
+     _EX_M1,
+     "Adam: A Method for Stochastic Optimization",
+     "We introduce Adam, an algorithm for first-order gradient-based optimization "
+     "of stochastic objective functions, based on adaptive estimates of lower-order "
+     "moments. The method is straightforward to implement, is computationally "
+     "efficient, has little memory requirements, is invariant to diagonal "
+     "rescaling of the gradients, and is well suited for problems that are large "
+     "in terms of data and/or parameters. The method is also appropriate for "
+     "non-stationary objectives and problems with very noisy and/or sparse "
+     "gradients. The hyper-parameters have intuitive interpretations and typically "
+     "require little tuning. Empirical results demonstrate that Adam works well in "
+     "practice and compares favorably to other stochastic optimization methods.",
+     {"TASK": ("R solves stochastic optimization; M solves question answering.", "N"),
+      "METHOD": ("Adam is a generic optimiser that M's abstract does not mention.", "L"),
+      "RESULT": ("R reports optimiser performance; M reports QA accuracy.", "N"),
+      "POSITIONING": ("R's abstract states no limitation or gap, so this aspect is missing.", "NA"),
+      "OVERALL": ("A general training tool, not specific to M's problem.", "L")}),
+
+    ("Competing fix for the same limitation: H, not E",
+     _EX_M2,
+     "Joint CTC-Attention based End-to-End Speech Recognition using Multi-task Learning",
+     "Recently, there has been an increasing interest in end-to-end speech "
+     "recognition that directly transcribes speech to text without any predefined "
+     "alignments. One approach is the attention-based encoder-decoder framework "
+     "that learns a mapping between variable-length input and output sequences in "
+     "one step using a purely data-driven method. The attention model has often "
+     "been shown to improve the performance over another end-to-end approach, the "
+     "Connectionist Temporal Classification (CTC), mainly because it explicitly "
+     "uses the history of the target character without any conditional "
+     "independence assumptions. However, we observed that the performance of the "
+     "attention has shown poor results in noisy condition and is hard to learn in "
+     "the initial training stage with long input sequences. This is because the "
+     "attention model is too flexible to predict proper alignments in such cases "
+     "due to the lack of left-to-right constraints as used in CTC. This paper "
+     "presents a novel method for end-to-end speech recognition to improve "
+     "robustness and achieve fast convergence by using a joint CTC-attention model "
+     "within the multi-task learning framework, thereby mitigating the alignment "
+     "issue. An experiment on the WSJ and CHiME-4 tasks demonstrates its "
+     "advantages over both the CTC and attention-based encoder-decoder baselines, "
+     "showing 5.4-14.6% relative improvements in Character Error Rate (CER).",
+     {"TASK": ("R targets end-to-end speech recognition, one of several monotonic tasks M addresses.", "M"),
+      "METHOD": ("R fixes attention misalignment with joint CTC training, a competing fix to M's monotonic attention.", "H"),
+      "RESULT": ("Both report speech recognition gains, but M's abstract names no shared benchmark.", "M"),
+      "POSITIONING": ("R states M's limitation: attention lacks left-to-right constraints and misaligns long inputs.", "H"),
+      "OVERALL": ("A direct competitor addressing the same attention alignment problem.", "H")}),
+]
 
 
-def build_extract_prompt(title: str, abstract: str) -> str:
-    aspect_list = "\n".join(
-        f"  {a}: {d['what']}\n      Present if: {d['present_if']}"
-        for a, d in ASPECT_DEFS.items()
-    )
-    return _EXTRACT_TEMPLATE.substitute(
-        aspect_list=aspect_list,
-        paper=_paper_block("PAPER", title, abstract),
-    )
+def _render_answer(ans: dict) -> str:
+    lines = [f'  "{k}": {{"reason": {json.dumps(r)}, "grade": "{g}"}}'
+             for k, (r, g) in ans.items()]
+    return "{\n" + ",\n".join(lines) + "\n}"
 
 
-# ---------------------------------------------------------------------------
-# Stage B — primary relation + overall relevance (one call per pair)
-# ---------------------------------------------------------------------------
-
-_RELATION_TEMPLATE = Template("""\
-M is the citing paper. R is a paper that M cites.
-
-Step 1. Choose the SINGLE primary relation of R to M, i.e. the strongest way
-R bears on M that the abstracts support. Choose exactly one:
-$relations
-If you choose COMPETES, also choose the primary aspect: TASK if the stronger
-link is that R solves the same specific problem, METHOD if it is that R uses
-a directly competing mechanism. For every other relation, primary aspect is
-null.
-
-Step 2. Give an overall relevance grade for how important R is to M, ignoring
-any division into aspects. This is a holistic judgement, not an average.
-$grade_scale
-$m_block
-$r_block
-Reply with JSON exactly in this form:
-{
-  "primary_relation": "<one of: $relation_names>",
-  "primary_aspect": "TASK" | "METHOD" | null,
-  "relation_evidence": {"M": "<quoted span>", "R": "<quoted span>"},
-  "overall": "<E|H|M|L|N, optional +/->",
-  "confidence": "sure|unsure",
-  "outside_knowledge": true|false
-}
-If the relation is BACKGROUND, relation evidence spans may be empty.
-""")
+def _render_examples() -> str:
+    parts = ["WORKED EXAMPLES",
+             "These examples were chosen to show every grade, so they contain more",
+             "high grades than a real reference list. Do not copy their grades;",
+             "judge each new pair from its own abstracts.", ""]
+    for i, (label, (mt, ma), rt, ra, ans) in enumerate(_EXAMPLES, 1):
+        parts += [f"--- Example {i}: {label} ---",
+                  _paper_block("M — citing paper", mt, ma),
+                  _paper_block("R — cited paper", rt, ra),
+                  "Answer:", _render_answer(ans), ""]
+    return "\n".join(parts)
 
 
-def build_relation_prompt(m_title: str, m_abstract: str,
-                          r_title: str, r_abstract: str) -> str:
-    return _RELATION_TEMPLATE.substitute(
-        relations=_relations_table(),
-        grade_scale=GRADE_SCALE,
+EXAMPLES_BLOCK = _render_examples()
+# Citing papers used in the examples: exclude them from the dataset.
+EXAMPLE_M_IDS = {"1703.08885", "1705.08091"}
+
+
+def build_prompt(m_title: str, m_abstract: str,
+                 r_title: str, r_abstract: str) -> str:
+    return _USER_TEMPLATE.substitute(
+        examples=EXAMPLES_BLOCK,
         m_block=_paper_block("M — citing paper", m_title, m_abstract),
         r_block=_paper_block("R — cited paper", r_title, r_abstract),
-        relation_names="|".join(RELATIONS),
     )
 
 
-# ---------------------------------------------------------------------------
-# Stage C — one aspect grade (one call per pair per aspect)
-# ---------------------------------------------------------------------------
-
-_ASPECT_TEMPLATE = Template("""\
-M is the citing paper. R is a paper that M cites.
-Grade ONE aspect only: $aspect.
-Question: how does R bear on M's $aspect? This is directional — judge what R
-contributes to M's $aspect, not how similar the two abstracts are overall.
-Ignore every other aspect.
-
-Definition of $aspect: $what
-
-Grade criteria for $aspect:
-$criteria
-
-Boundary rules:
-$rules
-
-$grade_scale
-Primary relation already assigned to this pair: $relation
-($relation_desc; it points to: $relation_aspect.)
-$relation_rule
-
-$m_block
-M's $aspect, as stated in its abstract: $m_spans
-
-$r_block
-R's $aspect, as stated in its abstract: $r_spans
-
-Reply with JSON exactly in this form:
-{
-  "aspect": "$aspect",
-  "grade": "<E|H|M|L|N, optional +/-, or N/A>",
-  "sublabel": $sublabel_field,
-  "evidence": {"M": "<quoted span>", "R": "<quoted span>"},
-  "reason": "<one sentence>",
-  "confidence": "sure|unsure",
-  "outside_knowledge": true|false,
-  "relation_doubt": true|false
-}
-Evidence spans are required for grades M and above.
-Set "relation_doubt" to true if the abstracts support a higher grade on
-$aspect than the primary relation's rule above allows, i.e. the assigned
-relation looks wrong. Still give the grade the rule allows; do not exceed it.
-Explain the doubt in "reason". Otherwise set it to false.
-Use "N/A" only if, on reading the full abstracts, M or R does not actually
-state $aspect (the quoted spans above were extracted wrongly). Then say which
-paper lacks it in "reason". Do not use N/A for a weak link; use L or N.
-""")
+def _norm_grade(g) -> str:
+    g = str(g or "").strip().upper().replace("/", "")   # "N/A" -> "NA"
+    g = re.sub(r"[+\-−]$", "", g)                       # drop any +/- modifier
+    return g
 
 
-_OTHER_ASPECT_RULE = (
-    "This relation does not point to {aspect}. You may give H or E only if "
-    "you can quote a separate span from R's abstract that supports it on "
-    "{aspect} by itself. Otherwise the grade is at most M."
-)
+def parse_reply(text: str) -> dict:
+    """Parse and validate a model reply.
 
-
-def _relation_rule(aspect: str, primary_relation: str,
-                   primary_aspect: str | None) -> tuple[str, str]:
-    """Return (what the relation points to, grading rule for this aspect)."""
-    _, aspects, cap = RELATIONS[primary_relation]
-    if primary_relation == "COMPETES":
-        aspects = (primary_aspect,)
-    if not aspects:
-        target = "no aspect"
-        rule = (f"This relation points to no aspect, so {aspect} is at most "
-                f"{cap} by default. You may give {BACKGROUND_HARD_CAP} only if "
-                f"you can quote a separate span from R's abstract that "
-                f"supports it on {aspect} by itself. Never give more than "
-                f"{BACKGROUND_HARD_CAP} for this relation; if the abstracts "
-                f"support H or E, give {BACKGROUND_HARD_CAP} and set "
-                f"\"relation_doubt\" to true.")
-    elif aspect in aspects:
-        target = aspect
-        if cap:
-            rule = (f"This relation points to {aspect}, but caps it: the "
-                    f"grade on {aspect} is at most {cap}.")
-        else:
-            rule = (f"This relation points to {aspect}; it may receive the "
-                    f"grade its criteria support without further evidence "
-                    f"beyond the quoted spans.")
-    else:
-        target = " or ".join(aspects)
-        rule = _OTHER_ASPECT_RULE.format(aspect=aspect)
-    return target, rule
-
-
-def build_aspect_prompt(aspect: str,
-                        m_title: str, m_abstract: str, m_spans: list[str],
-                        r_title: str, r_abstract: str, r_spans: list[str],
-                        primary_relation: str,
-                        primary_aspect: str | None = None) -> str:
-    """Call only when the aspect is present in both M and R (from Stage A).
-
-    `primary_aspect` comes from Stage B and is required ("TASK" or "METHOD")
-    when `primary_relation` is COMPETES; it is ignored otherwise.
+    Returns {key: {"grade", "value", "reason"}} for every key in KEYS.
+    Raises ValueError if the reply is not usable (re-ask the model then).
     """
-    if aspect not in ASPECT_DEFS:
-        raise ValueError(f"unknown aspect: {aspect}")
-    if primary_relation not in RELATIONS:
-        raise ValueError(f"unknown relation: {primary_relation}")
-    if primary_relation == "COMPETES" and primary_aspect not in ("TASK", "METHOD"):
-        raise ValueError("COMPETES needs primary_aspect 'TASK' or 'METHOD', "
-                         f"got {primary_aspect!r}")
-    d = ASPECT_DEFS[aspect]
-    rel_desc = RELATIONS[primary_relation][0]
-    rel_aspect, rel_rule = _relation_rule(aspect, primary_relation, primary_aspect)
-    return _ASPECT_TEMPLATE.substitute(
-        aspect=aspect,
-        what=d["what"],
-        criteria=d["criteria"],
-        rules=d["rules"],
-        grade_scale=GRADE_SCALE,
-        relation=primary_relation,
-        relation_desc=rel_desc,
-        relation_aspect=rel_aspect,
-        relation_rule=rel_rule,
-        m_block=_paper_block("M — citing paper", m_title, m_abstract),
-        m_spans=" | ".join(f'"{s}"' for s in m_spans),
-        r_block=_paper_block("R — cited paper", r_title, r_abstract),
-        r_spans=" | ".join(f'"{s}"' for s in r_spans),
-        sublabel_field='"DATA" or null' if aspect == "METHOD" else "null",
-    )
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text or "", re.S)
+        if not m:
+            raise ValueError("no JSON object in reply")
+        obj = json.loads(m.group(0))
+    out = {}
+    for k in KEYS:
+        v = obj.get(k)
+        if not isinstance(v, dict):
+            raise ValueError(f"missing {k}")
+        g = _norm_grade(v.get("grade"))
+        if g not in GRADES or (k == "OVERALL" and g == "NA"):
+            raise ValueError(f"invalid grade for {k}: {v.get('grade')!r}")
+        out[k] = {"grade": g, "value": GRADE_VALUES[g],
+                  "reason": str(v.get("reason", "")).strip()}
+    return out
