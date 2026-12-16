@@ -12,7 +12,7 @@ Output:
    "OVERALL":     {"grade": "M",  "reason": "..."}}
 
 Field-neutral definitions are shared. By default one mixed example set (CS and
-physics) is used, so no field label is needed; build_prompt(..., field="cs" |
+physics) is used, so no field label is needed; build_messages(..., field="cs" |
 "physics") selects a field-specific set if the field is known.
 
 This file only builds the prompt and parses the reply. It makes no model calls.
@@ -24,7 +24,10 @@ from string import Template
 
 # v1.4.2: METHOD is NA (not L) when M's abstract only reviews or discusses and
 #         names no technique (physics reviews were graded L on every reference).
-PROMPT_VERSION = "v1.4.2-fewshot"
+# v1.4.3: same instructions and examples, now in the system message with only the
+#         pair in the user message (and the reply format before the pair), so
+#         OpenAI prompt caching reuses the shared part instead of re-writing it.
+PROMPT_VERSION = "v1.4.3-fewshot"
 
 ASPECTS = ["TASK", "METHOD", "RESULT", "POSITIONING"]
 KEYS = ASPECTS + ["OVERALL"]          # OVERALL: aspect-free importance of R to M
@@ -38,7 +41,10 @@ Shared words are not evidence: a link must concern what the papers do, address
 or find. Reply with a single JSON object and nothing else.
 """
 
-_USER_TEMPLATE = Template("""\
+# Shared part: instructions, worked examples and reply format. It goes in the
+# system message and is identical for every pair of an example set, so OpenAI
+# prompt caching can reuse it (the cache breakpoint sits at the end of a message).
+_SHARED_TEMPLATE = Template("""\
 M is the citing paper. R is a paper that M cites.
 For each aspect, judge what R contributes to M on that aspect.
 
@@ -95,11 +101,8 @@ RULES
     20 words, naming the link or the lack of one.
 
 $examples
-NOW GRADE THIS PAIR
-
-$m_block
-$r_block
-Reply with JSON exactly in this form:
+REPLY FORMAT
+For the pair in the next message, reply with JSON exactly in this form:
 {
   "TASK":        {"reason": "...", "grade": "E|H|M|L|N|NA"},
   "METHOD":      {"reason": "...", "grade": "E|H|M|L|N|NA"},
@@ -107,6 +110,15 @@ Reply with JSON exactly in this form:
   "POSITIONING": {"reason": "...", "grade": "E|H|M|L|N|NA"},
   "OVERALL":     {"reason": "...", "grade": "E|H|M|L|N"}
 }
+""")
+
+# Per-pair part: the user message.
+_PAIR_TEMPLATE = Template("""\
+NOW GRADE THIS PAIR
+
+$m_block
+$r_block
+Reply with the JSON object only.
 """)
 
 
@@ -430,17 +442,36 @@ def field_for_domain(domain: str | None) -> str:
 EXAMPLE_M_IDS = {"1703.08885", "1705.08091", "0709.2332", "0802.0313"}
 
 
-def build_prompt(m_title: str, m_abstract: str,
-                 r_title: str, r_abstract: str, field: str = "mixed") -> str:
-    """field selects the worked examples: "mixed" (default, no field needed),
-    "cs" or "physics"."""
-    if field not in EXAMPLE_BLOCKS:
+SYSTEM_MESSAGES = {field: SYSTEM_PROMPT + "\n" + _SHARED_TEMPLATE.substitute(examples=block)
+                   for field, block in EXAMPLE_BLOCKS.items()}
+
+
+def build_messages(m_title: str, m_abstract: str,
+                   r_title: str, r_abstract: str, field: str = "mixed") -> list[dict]:
+    """Chat messages for one pair: the shared system message of the example set
+    (identical for every pair, so it can be cached) and a user message with the pair.
+    field selects the worked examples: "mixed" (default), "cs" or "physics"."""
+    if field not in SYSTEM_MESSAGES:
         raise ValueError(f"unknown field {field!r}; expected one of {FIELDS}")
-    return _USER_TEMPLATE.substitute(
-        examples=EXAMPLE_BLOCKS[field],
+    pair = _PAIR_TEMPLATE.substitute(
         m_block=_paper_block("M — citing paper", m_title, m_abstract),
         r_block=_paper_block("R — cited paper", r_title, r_abstract),
     )
+    return [{"role": "system", "content": SYSTEM_MESSAGES[field]},
+            {"role": "user", "content": pair}]
+
+
+def cache_key(field: str = "mixed") -> str:
+    """prompt_cache_key for requests sharing a system message."""
+    return f"facet-{PROMPT_VERSION}-{field}"
+
+
+def build_prompt(m_title: str, m_abstract: str,
+                 r_title: str, r_abstract: str, field: str = "mixed") -> str:
+    """The whole prompt as one text (shared part + pair), e.g. for notebooks.
+    API calls should use build_messages, which keeps the shared part cacheable."""
+    sys_msg, user = build_messages(m_title, m_abstract, r_title, r_abstract, field)
+    return sys_msg["content"].removeprefix(SYSTEM_PROMPT + "\n") + "\n" + user["content"]
 
 
 def _norm_grade(g) -> str:

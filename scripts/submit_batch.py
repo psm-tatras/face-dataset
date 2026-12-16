@@ -160,11 +160,12 @@ def _add_processed(ids: list[str]) -> None:
 
 
 def _pending_ids() -> set[str]:
-    """custom_ids in submitted batches whose results were not downloaded yet."""
+    """custom_ids in submitted batches whose results were not downloaded yet,
+    and in run_sync.py runs that have not finished (resume or finalize them)."""
     ids = set()
     for run_file in BATCH_DIR.glob("*/run.json"):
         run = json.loads(run_file.read_text())
-        if run.get("openai_batch_id") and not run.get("ended_utc"):
+        if (run.get("openai_batch_id") or run.get("mode") == "sync") and not run.get("ended_utc"):
             pairs = run_file.parent / "pairs.jsonl"
             ids |= {json.loads(l)["custom_id"] for l in pairs.read_text().splitlines() if l.strip()}
     return ids
@@ -202,7 +203,8 @@ def _read_domains(paths: list[str]) -> tuple[dict[str, str], dict[str, float]]:
 def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
            ids_file: str | None = None, data: list[str] = (),
            domain_files: list[str] | None = None, min_conf: float = 0.8,
-           no_domains: bool = False, keep_reviews: bool = False) -> None:
+           no_domains: bool = False, keep_reviews: bool = False,
+           reasoning_effort: str | None = None) -> str:
     """Build one chat request per (M, R) pair and submit them.
 
     Either the first n_m usable papers, or exactly the pairs listed in ids_file.
@@ -279,17 +281,20 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
             if custom_id in done:            # graded already, or in a batch not yet downloaded
                 n_done += 1
                 continue
-            prompt = P.build_prompt(m_title, m_abs, r_title, r_abs, field=field)
+            body = {
+                "model": model,
+                # shared system message + pair; same key per example set -> cache reuse
+                "messages": P.build_messages(m_title, m_abs, r_title, r_abs, field=field),
+                "prompt_cache_key": P.cache_key(field),
+                "response_format": {"type": "json_object"},
+            }
+            if reasoning_effort:
+                body["reasoning_effort"] = reasoning_effort
             lines.append({
                 "custom_id": custom_id,
                 "method": "POST",
                 "url": "/v1/chat/completions",
-                "body": {
-                    "model": model,
-                    "messages": [{"role": "system", "content": P.SYSTEM_PROMPT},
-                                 {"role": "user", "content": prompt}],
-                    "response_format": {"type": "json_object"},
-                },
+                "body": body,
             })
             pairs.append({"custom_id": custom_id, "m_id": m_id, "r_id": r_id,
                           "domain": domain, "domain_conf": conf, "field": field, **scores})
@@ -336,6 +341,7 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "low_conf_m": low_conf_m,                       # domain known but unsure -> mixed
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model,
+        "reasoning_effort": reasoning_effort,             # None = the model's default
         "prompt_version": P.PROMPT_VERSION,
         "m_ids": used,
         "n_requests": len(lines),
@@ -370,6 +376,7 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         (out / "batch.json").write_text(batch.model_dump_json(indent=1))
         print(f"  openai batch {batch.id} ({batch.status})")
     (out / "run.json").write_text(json.dumps(run, indent=1, ensure_ascii=False))
+    return run_id
 
 
 def _error_code(row: dict):
@@ -457,7 +464,18 @@ def download(run_id: str, watch: int = 0) -> None:
         return
     raw = client.files.content(batch.output_file_id).text
     (out / "output.jsonl").write_text(raw)
+    save_results(out, run, raw, failed, batch.status)
 
+
+def save_results(out: Path, run: dict, raw: str, failed: list[str], status: str) -> None:
+    """Turn a run's raw output (batch output format) into records.jsonl and finish the run.
+
+    raw: output.jsonl text, one {"custom_id", "response": {"body": chat completion}}
+    per line; failed: custom_ids that errored. Writes records.jsonl,
+    failed_ids.txt and missing_ids.txt, adds the graded pairs to
+    processed_ids.txt and marks the run ended. Shared by download and run_sync.py.
+    """
+    run_id = run["run_id"]
     meta = {}
     for line in (out / "pairs.jsonl").read_text().splitlines():
         p = json.loads(line)
@@ -490,17 +508,17 @@ def download(run_id: str, watch: int = 0) -> None:
     (out / "missing_ids.txt").write_text("".join(cid + "\n" for cid in missing))
     print(f"{len(ok_ids)} parsed, {len(failed)} failed/unusable -> {out / 'records.jsonl'}")
     if missing:
-        print(f"  {len(missing)} requests never ran (batch {batch.status}) -> missing_ids.txt")
+        print(f"  {len(missing)} requests never ran (run {status}) -> missing_ids.txt")
     _add_processed(ok_ids)
-    mark_ended()
+    run["ended_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    run["final_status"] = status
+    (out / "run.json").write_text(json.dumps(run, indent=1, ensure_ascii=False))
     print(f"  {len(ok_ids)} pairs added to {PROCESSED_FILE} "
           f"(failed/missing ones stay unprocessed, so the next create picks them up)")
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("create", help="build and submit a batch")
+def add_create_args(a: argparse.ArgumentParser) -> None:
+    """Options of `create`, shared with run_sync.py."""
     a.add_argument("n_m", type=int, nargs="?", help="number of citing papers (first N usable, by file name)")
     a.add_argument("--ids", metavar="FILE", help="only these m_id__r_id pairs (e.g. failed_ids.txt)")
     a.add_argument("-i", "--input", "--data", dest="data", nargs="+", metavar="DIR", required=True,
@@ -518,9 +536,27 @@ if __name__ == "__main__":
                         "get the mixed examples (default 0.8; 0 disables)")
     a.add_argument("--desc", required=True, help="short description of this run")
     a.add_argument("--model", default=DEFAULT_MODEL)
-    a.add_argument("--dry-run", action="store_true", help="write the files, do not upload")
     a.add_argument("--keep-reviews", action="store_true",
                    help="also grade citing papers that look like reviews, surveys, lectures or talks")
+    a.add_argument("--reasoning-effort", metavar="LEVEL",
+                   help="reasoning effort sent with each request (e.g. minimal, low); "
+                        "default: the model's own. Lower = fewer output tokens, may change grades")
+
+
+def create_from_args(ap: argparse.ArgumentParser, args, dry_run: bool) -> str:
+    if (args.n_m is None) == (args.ids is None):
+        ap.error("create needs either n_m or --ids, not both")
+    return create(args.n_m, args.desc, args.model, dry_run, args.ids, args.data,
+                  args.domains, args.min_conf, args.no_domains, args.keep_reviews,
+                  args.reasoning_effort)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("create", help="build and submit a batch")
+    add_create_args(a)
+    a.add_argument("--dry-run", action="store_true", help="write the files, do not upload")
     b = sub.add_parser("download", help="download results if the batch is complete")
     b.add_argument("run_id")
     b.add_argument("--watch", type=int, default=0, metavar="SEC",
@@ -528,9 +564,6 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     if args.cmd == "create":
-        if (args.n_m is None) == (args.ids is None):
-            ap.error("create needs either n_m or --ids, not both")
-        create(args.n_m, args.desc, args.model, args.dry_run, args.ids, args.data,
-               args.domains, args.min_conf, args.no_domains, args.keep_reviews)
+        create_from_args(ap, args, args.dry_run)
     else:
         download(args.run_id, args.watch)
