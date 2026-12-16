@@ -17,7 +17,7 @@ searched recursively; both archive formats are read (see load_paper).
 
 Few-shot examples by field: --domains takes one or more {m_id: domain} files from
 notebooks/qwen_domain_classification.ipynb (default: DOMAINS in .env, paths
-separated by spaces). create stops if neither is given; pass --no-domains to
+separated by spaces; quote a path that contains one). create stops if neither is given; pass --no-domains to
 grade everything with the mixed set on purpose.
 Physics papers get the physics examples, CS/EESS/Statistics the CS ones, and
 everything else (maths, biology, unclassified, no --domains) the mixed set.
@@ -47,6 +47,7 @@ Files in outputs/batches/<run_id>/:
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -180,7 +181,7 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         if not Path(d).is_dir():
             sys.exit(f"input folder not found: {d}")
     if domain_files is None and os.getenv("DOMAINS"):
-        domain_files = os.environ["DOMAINS"].split()
+        domain_files = shlex.split(os.environ["DOMAINS"])
     if not domain_files and not no_domains:
         sys.exit("no domain files: pass --domains FILE... (or set DOMAINS in .env), "
                  "or --no-domains to give every paper the mixed examples")
@@ -460,11 +461,14 @@ if __name__ == "__main__":
     a.add_argument("--ids", metavar="FILE", help="only these m_id__r_id pairs (e.g. failed_ids.txt)")
     a.add_argument("-i", "--input", "--data", dest="data", nargs="+", metavar="DIR", required=True,
                    help="input folder(s) of citing-paper JSON files, e.g. 10K-data/facet_5K_1")
-    a.add_argument("--domains", nargs="+", metavar="FILE",
-                   help="{m_id: domain} file(s) from the Qwen classifier; picks the "
-                        "few-shot examples per paper (default: DOMAINS in .env; none -> mixed)")
-    a.add_argument("--no-domains", action="store_true",
-                   help="no domain files: every paper gets the mixed examples")
+    dom = a.add_mutually_exclusive_group()
+    dom.add_argument("--domains", nargs="+", metavar="FILE",
+                     help="{m_id: domain} file(s) from the Qwen classifier; picks the "
+                          "few-shot examples per paper (default: DOMAINS in .env; "
+                          "required unless --no-domains)")
+    dom.add_argument("--no-domains", action="store_true",
+                     help="no domain files: every paper gets the mixed examples "
+                          "(also ignores DOMAINS in .env)")
     a.add_argument("--min-conf", type=float, default=0.8, metavar="P",
                    help="papers whose domain confidence (<domains>_conf.json) is below P "
                         "get the mixed examples (default 0.8; 0 disables)")
