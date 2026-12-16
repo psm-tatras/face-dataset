@@ -70,12 +70,17 @@ from utils import prompts as P  # noqa: E402
 load_dotenv(ROOT / ".env", override=True)
 
 BATCH_DIR = ROOT / "outputs" / "batches"
-# Every (M, R) pair graded successfully in a downloaded run; create skips these.
+# Every (M, R) pair graded successfully, per judging model; create skips these.
+# gpt-6-luna keeps the original name; other models get processed_ids__<model>.txt,
+# so a second judge grades the same pairs instead of skipping them.
 PROCESSED_FILE = BATCH_DIR / "processed_ids.txt"
+LEGACY_MODEL = "gpt-6-luna"
 ENDED = {"completed", "failed", "expired", "cancelled"}
 # Error codes meaning the account ran out of tokens / quota / budget.
 TOKEN_ERRORS = {"insufficient_quota", "billing_hard_limit_reached", "token_limit_exceeded"}
 DEFAULT_MODEL = os.getenv("OPENAI_MODEL") or "gpt-6-luna"
+PROVIDER_MODELS = {"openai": DEFAULT_MODEL, "anthropic": "claude-haiku-5-5"}
+ANTHROPIC_MAX_TOKENS = 4096    # hard cap on thinking + reply; a reply needs ~200
 # Cancel a running batch only when failures pass this: a few stray failures
 # (timeouts, server errors) are normal; quota exhaustion fails many quickly.
 CANCEL_MIN_FAILED = 5
@@ -145,26 +150,37 @@ def load_paper(path: Path):
     return m_id, _text(d.get("m_title")), _text(d.get("m_abstract")), refs
 
 
-def _read_processed() -> set[str]:
-    """custom_ids (m_id__r_id) graded successfully in any downloaded run."""
-    if not PROCESSED_FILE.exists():
+def processed_file(model: str) -> Path:
+    """processed_ids.txt for gpt-6-luna, processed_ids__<model>.txt for any other judge."""
+    if model == LEGACY_MODEL:
+        return PROCESSED_FILE
+    return BATCH_DIR / f"processed_ids__{re.sub(r'[^A-Za-z0-9._-]', '_', model)}.txt"
+
+
+def _read_processed(model: str) -> set[str]:
+    """custom_ids (m_id__r_id) this model graded successfully in any finished run."""
+    f = processed_file(model)
+    if not f.exists():
         return set()
-    return {l.strip() for l in PROCESSED_FILE.read_text().splitlines() if l.strip()}
+    return {l.strip() for l in f.read_text().splitlines() if l.strip()}
 
 
-def _add_processed(ids: list[str]) -> None:
-    """Merge ids into the processed list (kept sorted, no duplicates)."""
-    all_ids = _read_processed() | set(ids)
-    PROCESSED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PROCESSED_FILE.write_text("".join(i + "\n" for i in sorted(all_ids)))
+def _add_processed(ids: list[str], model: str) -> None:
+    """Merge ids into the model's processed list (kept sorted, no duplicates)."""
+    all_ids = _read_processed(model) | set(ids)
+    f = processed_file(model)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("".join(i + "\n" for i in sorted(all_ids)))
 
 
-def _pending_ids() -> set[str]:
-    """custom_ids in submitted batches whose results were not downloaded yet,
-    and in run_sync.py runs that have not finished (resume or finalize them)."""
+def _pending_ids(model: str) -> set[str]:
+    """custom_ids this model has in submitted batches not yet downloaded, and in
+    run_sync.py runs that have not finished (resume or finalize them)."""
     ids = set()
     for run_file in BATCH_DIR.glob("*/run.json"):
         run = json.loads(run_file.read_text())
+        if run.get("model", LEGACY_MODEL) != model:
+            continue
         if (run.get("openai_batch_id") or run.get("mode") == "sync") and not run.get("ended_utc"):
             pairs = run_file.parent / "pairs.jsonl"
             ids |= {json.loads(l)["custom_id"] for l in pairs.read_text().splitlines() if l.strip()}
@@ -200,11 +216,43 @@ def _read_domains(paths: list[str]) -> tuple[dict[str, str], dict[str, float]]:
     return domains, conf
 
 
+def _request_body(provider: str, model: str, field: str, reasoning_effort: str | None,
+                  no_thinking: bool, messages: list[dict]) -> dict:
+    """One request body. Both put the shared instructions and examples in a cached
+    system prompt and the pair in the user message (see prompts.build_messages)."""
+    system, user = messages
+    if provider == "openai":
+        body = {"model": model, "messages": messages,
+                "prompt_cache_key": P.cache_key(field),   # same key per example set -> cache reuse
+                "response_format": {"type": "json_object"}}
+        if reasoning_effort:
+            body["reasoning_effort"] = reasoning_effort
+        return body
+    # anthropic: system prompt as a text block with a cache breakpoint at its end
+    body = {"model": model, "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "system": [{"type": "text", "text": system["content"],
+                        "cache_control": {"type": "ephemeral"}}],
+            "messages": [user]}
+    if reasoning_effort:
+        body["output_config"] = {"effort": reasoning_effort}
+    if no_thinking:
+        body["thinking"] = {"type": "disabled"}
+    return body
+
+
+def _reply_text(body: dict) -> str:
+    """The reply text of an OpenAI chat completion or an Anthropic message."""
+    if "choices" in body:
+        return body["choices"][0]["message"]["content"]
+    return "".join(b.get("text", "") for b in body["content"] if b.get("type") == "text")
+
+
 def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
            ids_file: str | None = None, data: list[str] = (),
            domain_files: list[str] | None = None, min_conf: float = 0.8,
            no_domains: bool = False, keep_reviews: bool = False,
-           reasoning_effort: str | None = None) -> str:
+           reasoning_effort: str | None = None, provider: str = "openai",
+           no_thinking: bool = False) -> str:
     """Build one chat request per (M, R) pair and submit them.
 
     Either the first n_m usable papers, or exactly the pairs listed in ids_file.
@@ -238,10 +286,10 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         sys.exit(f"no .json files in {data}")
     print(f"{len(files)} paper files in {', '.join(data)}")
     want = _read_ids(ids_file) if ids_file else None
-    processed, pending = _read_processed(), _pending_ids()
+    processed, pending = _read_processed(model), _pending_ids(model)
     if want is None:
         done = processed | pending
-        print(f"skipping {len(processed)} processed pairs ({PROCESSED_FILE.name}) "
+        print(f"skipping {len(processed)} pairs {model} already graded ({processed_file(model).name}) "
               f"and {len(pending)} in batches not yet downloaded")
     else:                                    # --ids is an explicit rerun: processed pairs are re-sent
         done = pending
@@ -281,15 +329,8 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
             if custom_id in done:            # graded already, or in a batch not yet downloaded
                 n_done += 1
                 continue
-            body = {
-                "model": model,
-                # shared system message + pair; same key per example set -> cache reuse
-                "messages": P.build_messages(m_title, m_abs, r_title, r_abs, field=field),
-                "prompt_cache_key": P.cache_key(field),
-                "response_format": {"type": "json_object"},
-            }
-            if reasoning_effort:
-                body["reasoning_effort"] = reasoning_effort
+            body = _request_body(provider, model, field, reasoning_effort, no_thinking,
+                                 P.build_messages(m_title, m_abs, r_title, r_abs, field=field))
             lines.append({
                 "custom_id": custom_id,
                 "method": "POST",
@@ -341,7 +382,9 @@ def create(n_m: int | None, desc: str, model: str, dry_run: bool = False,
         "low_conf_m": low_conf_m,                       # domain known but unsure -> mixed
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "model": model,
+        "provider": provider,
         "reasoning_effort": reasoning_effort,             # None = the model's default
+        "no_thinking": no_thinking,
         "prompt_version": P.PROMPT_VERSION,
         "m_ids": used,
         "n_requests": len(lines),
@@ -493,7 +536,7 @@ def save_results(out: Path, run: dict, raw: str, failed: list[str], status: str)
             try:
                 body = row["response"]["body"]
                 rec["model"] = body["model"]
-                parsed = P.parse_reply(body["choices"][0]["message"]["content"])
+                parsed = P.parse_reply(_reply_text(body))
                 rec["aspects"] = {a: parsed[a] for a in P.ASPECTS}
                 rec["overall"] = parsed["OVERALL"]
                 ok_ids.append(cid)
@@ -509,11 +552,11 @@ def save_results(out: Path, run: dict, raw: str, failed: list[str], status: str)
     print(f"{len(ok_ids)} parsed, {len(failed)} failed/unusable -> {out / 'records.jsonl'}")
     if missing:
         print(f"  {len(missing)} requests never ran (run {status}) -> missing_ids.txt")
-    _add_processed(ok_ids)
+    _add_processed(ok_ids, run.get("model", LEGACY_MODEL))
     run["ended_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     run["final_status"] = status
     (out / "run.json").write_text(json.dumps(run, indent=1, ensure_ascii=False))
-    print(f"  {len(ok_ids)} pairs added to {PROCESSED_FILE} "
+    print(f"  {len(ok_ids)} pairs added to {processed_file(run.get('model', LEGACY_MODEL))} "
           f"(failed/missing ones stay unprocessed, so the next create picks them up)")
 
 
@@ -535,7 +578,9 @@ def add_create_args(a: argparse.ArgumentParser) -> None:
                    help="papers whose domain confidence (<domains>_conf.json) is below P "
                         "get the mixed examples (default 0.8; 0 disables)")
     a.add_argument("--desc", required=True, help="short description of this run")
-    a.add_argument("--model", default=DEFAULT_MODEL)
+    a.add_argument("--model", default=None,
+                   help=f"judging model (default: {PROVIDER_MODELS['openai']} for openai, "
+                        f"{PROVIDER_MODELS['anthropic']} for anthropic)")
     a.add_argument("--keep-reviews", action="store_true",
                    help="also grade citing papers that look like reviews, surveys, lectures or talks")
     a.add_argument("--reasoning-effort", metavar="LEVEL",
@@ -546,9 +591,11 @@ def add_create_args(a: argparse.ArgumentParser) -> None:
 def create_from_args(ap: argparse.ArgumentParser, args, dry_run: bool) -> str:
     if (args.n_m is None) == (args.ids is None):
         ap.error("create needs either n_m or --ids, not both")
-    return create(args.n_m, args.desc, args.model, dry_run, args.ids, args.data,
+    provider = getattr(args, "provider", "openai")
+    model = args.model or PROVIDER_MODELS[provider]
+    return create(args.n_m, args.desc, model, dry_run, args.ids, args.data,
                   args.domains, args.min_conf, args.no_domains, args.keep_reviews,
-                  args.reasoning_effort)
+                  args.reasoning_effort, provider, getattr(args, "no_thinking", False))
 
 
 if __name__ == "__main__":
