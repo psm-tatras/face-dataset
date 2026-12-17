@@ -236,8 +236,30 @@ def _request_body(provider: str, model: str, field: str, reasoning_effort: str |
     if reasoning_effort:
         body["output_config"] = {"effort": reasoning_effort}
     if no_thinking:
-        body["thinking"] = {"type": "disabled"}
+        body["thinking"] = _thinking_off(model, reasoning_effort)
+    if model in FALLBACK_MODELS:
+        # On a safety decline the API re-runs the request on a fallback model in the
+        # same call (response "model" then names that model; records keep it).
+        body["fallbacks"] = "default"
     return body
+
+
+# Claude models whose requests carry server-side refusal fallbacks
+# (beta header added by run_sync.AnthropicClient).
+FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+def _thinking_off(model: str, effort: str | None) -> dict:
+    """The thinking setting that turns thinking off for this model, or exit if it cannot."""
+    if effort in ("xhigh", "max"):
+        sys.exit(f"--no-thinking needs --reasoning-effort high or below for {model}")
+    if model.startswith(("claude-opus-5-5", "claude-fable", "claude-mythos")):
+        sys.exit(f"{model} cannot turn thinking off; drop --no-thinking and use "
+                 f"--reasoning-effort low instead")
+    if model.startswith("claude-sonnet-5-5"):
+        return {"type": "between_tools"}   # Sonnet 5.5's thinking-off mode; "disabled" is a 400
+    return {"type": "disabled"}
 
 
 def _reply_text(body: dict) -> str:

@@ -21,7 +21,11 @@ create takes every option of submit_batch.py create (--ids, --min-conf, ...)
 plus the rate options below. --provider anthropic grades with Claude (default
 claude-haiku-5-5): the shared instructions and examples go in a system prompt
 with a cache breakpoint, --reasoning-effort sets output_config.effort and
---no-thinking turns thinking off. Each judging model keeps its own processed
+--no-thinking turns thinking off (not possible on claude-opus-5-5; Sonnet 5.5
+uses its between_tools mode). Requests to claude-opus-5-5 and claude-sonnet-5-5
+carry server-side refusal fallbacks: if Claude declines a pair on safety grounds,
+the API re-grades it with a fallback model and records keep the model that
+answered. Credentials: ANTHROPIC_API_KEY in .env, or `ant auth login`. Each judging model keeps its own processed
 list (processed_ids.txt for gpt-6-luna, processed_ids__<model>.txt otherwise),
 so a second judge grades the same pairs as the first. Responses are appended to output.jsonl as they
 arrive, so an interrupted run loses nothing: resume sends only what is not
@@ -49,10 +53,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import submit_batch as SB  # noqa: E402  (also loads .env and utils.prompts)
 
-# List prices, USD per 1M tokens (gpt-6-luna and claude-haiku-5-5 are the same),
-# for the running cost estimate only. Cache writes cost 1.25x the input rate.
-PRICE_INPUT, PRICE_CACHED, PRICE_OUTPUT = 0.10, 0.01, 0.50
-PRICE_CACHE_WRITE = 1.25 * PRICE_INPUT
+# List prices, USD per 1M tokens: (input, cache read, output), for the running cost
+# estimate only. Cache writes cost 1.25x the input rate. Haiku 5.5's price is for
+# prompts up to 100K tokens (ours are ~6K).
+PRICES = {"gpt-6-luna": (0.10, 0.01, 0.50),
+          "claude-haiku-5-5": (0.10, 0.01, 0.50),
+          "claude-sonnet-5-5": (2.00, 0.10, 10.00),
+          "claude-opus-5-5": (4.00, 0.20, 20.00)}
 MAX_TRIES = 6           # per request, for server / timeout errors
 MAX_RATE_TRIES = 30     # per request, for 429 rate/ramp limits (they clear on their own)
 REPORT_EVERY = 30       # seconds between progress lines
@@ -163,17 +170,21 @@ class AnthropicClient:
 
     # Request fields sent through extra_body, so an older SDK that does not know
     # them still passes them on to the API.
-    EXTRA = ("output_config", "thinking")
+    EXTRA = ("output_config", "thinking", "fallbacks")
 
     def __init__(self):
         import anthropic
         self.sdk = anthropic
+        # Credentials: ANTHROPIC_API_KEY (e.g. in .env) or an `ant auth login` profile.
         self.client = anthropic.AsyncAnthropic(max_retries=0, timeout=120)
 
     async def send(self, body: dict):
         params = {k: v for k, v in body.items() if k not in self.EXTRA}
         extra = {k: body[k] for k in self.EXTRA if k in body}
-        return await self.client.messages.create(**params, **({"extra_body": extra} if extra else {}))
+        opts = {"extra_body": extra} if extra else {}
+        if "fallbacks" in body:
+            opts["extra_headers"] = {"anthropic-beta": SB.FALLBACK_BETA}
+        return await self.client.messages.create(**params, **opts)
 
     def classify(self, e: Exception) -> tuple[str, str, str, float | None]:
         a = self.sdk
@@ -204,7 +215,7 @@ class AnthropicClient:
                 "out": u.output_tokens, "thought": int(thought)}
 
 
-async def _run(out: Path, provider: str, tpm: int, rpm: int, otpm: int | None,
+async def _run(out: Path, provider: str, model: str, tpm: int, rpm: int, otpm: int | None,
                concurrency: int) -> str:
     """Send every request of the run not yet in output.jsonl. Returns the final status."""
     done = _ids_in(out / "output.jsonl")
@@ -293,15 +304,18 @@ async def _run(out: Path, provider: str, tpm: int, rpm: int, otpm: int | None,
         rate = n / mins if mins else 0
         eta = (todo - n) / rate if rate else float("inf")
         plain = stats["in"] - stats["cached"] - stats["written"]
-        cost = (plain * PRICE_INPUT + stats["cached"] * PRICE_CACHED
-                + stats["written"] * PRICE_CACHE_WRITE + stats["out"] * PRICE_OUTPUT) / 1e6
+        if model in PRICES:
+            p_in, p_read, p_out = PRICES[model]
+            cost = f"~${(plain * p_in + stats['cached'] * p_read + stats['written'] * 1.25 * p_in + stats['out'] * p_out) / 1e6:.2f}"
+        else:
+            cost = f"cost n/a ({model} not in PRICES)"
         share = lambda k, of: stats[k] / stats[of] if stats[of] else 0
         thinking = (f"{share('reasoning', 'out'):.0%} reasoning" if provider == "openai"
                     else f"thinking in {share('thought', 'ok'):.0%} of replies")
         print(f"  {n}/{todo} ({stats['err']} failed, {stats['retries']} retries) | "
               f"{rate:.0f} req/min, ETA {eta:.0f} min | {stats['in'] / 1e6:.1f}M in "
               f"({share('cached', 'in'):.0%} cache read, {share('written', 'in'):.0%} cache write), "
-              f"{stats['out'] / 1e6:.2f}M out ({thinking}, {share('out', 'ok'):.0f}/reply) | ~${cost:.2f}")
+              f"{stats['out'] / 1e6:.2f}M out ({thinking}, {share('out', 'ok'):.0f}/reply) | {cost}")
 
     async def reporter() -> None:
         while True:
@@ -344,12 +358,13 @@ def run_dir(run_id: str) -> Path:
 
 
 def execute(out: Path, args) -> None:
-    provider = json.loads((out / "run.json").read_text()).get("provider", "openai")
+    run = json.loads((out / "run.json").read_text())
+    provider, model = run.get("provider", "openai"), run["model"]
     d = DEFAULTS[provider]
     tpm, rpm = args.tpm or d["tpm"], args.rpm or d["rpm"]
     otpm = args.otpm or d["otpm"]
     try:
-        status = asyncio.run(_run(out, provider, tpm, rpm, otpm, args.concurrency))
+        status = asyncio.run(_run(out, provider, model, tpm, rpm, otpm, args.concurrency))
     except KeyboardInterrupt:
         print(f"\ninterrupted; answers so far are saved. Continue with: "
               f"python scripts/run_sync.py resume {out.name}")
