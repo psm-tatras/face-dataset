@@ -504,3 +504,244 @@ def parse_reply(text: str) -> dict:
         out[k] = {"grade": g, "value": GRADE_VALUES[g],
                   "reason": str(v.get("reason", "")).strip()}
     return out
+
+# ===========================================================================
+# Aspect EXTRACTION (extractive): copy the spans of one abstract that state
+# its TASK, METHOD, RESULT and POSITIONING. Same aspects and definitions as
+# the grading prompt above, so extracted spans and grades mean the same thing.
+# Layout as for grading: instructions + examples in the system message
+# (cacheable), the paper alone in the user message.
+# ===========================================================================
+
+EXTRACT_PROMPT_VERSION = "x1.0-extractive"
+EXTRACT_MAX_SPANS = 4                    # per aspect
+
+EXTRACT_SYSTEM_PROMPT = """\
+You are an expert annotator of scientific papers. You mark the parts of an
+abstract that state the paper's task, method, result and positioning, by
+copying them exactly. You never paraphrase. Reply with a single JSON object
+and nothing else.
+"""
+
+_EXTRACT_TEMPLATE = Template("""\
+Mark, in the ABSTRACT of one paper, the spans that state each aspect of that
+paper. The title is context only: never copy spans from the title.
+
+ASPECTS (the paper's own, not the work it cites or builds on)
+  TASK        = the problem the paper solves or the question it studies (not
+                the research area).
+  METHOD      = how the paper does it: model, algorithm, mechanism, training
+                setup, derivation or proof technique, calculational scheme,
+                experimental or observational setup, instrument. Datasets,
+                benchmarks and codes the paper uses also count as METHOD.
+  RESULT      = what the paper reports: performance, measurements, computed
+                quantities, theorems or bounds, comparisons, findings.
+  POSITIONING = the limitation, gap or motivation the paper states, including
+                shortcomings of earlier work that it addresses.
+
+EXTRACTION RULES
+  1. Copy, never write. Every span must be an exact, contiguous substring of
+     the abstract: same words, spelling, case, symbols, LaTeX and
+     punctuation, even if they contain typos. No ellipses ("..."), no
+     joining of separate pieces, no added or changed words.
+  2. Take the shortest stretch that still states the aspect on its own,
+     usually a clause or a noun phrase; at most one sentence. Leave out
+     openers such as "In this paper, we" or "Our results show that".
+  3. Up to $max_spans spans per aspect, in the order they appear. Use several
+     spans when the abstract states several distinct items (e.g. two
+     components of a method, a dataset, two findings); do not split one
+     statement into pieces.
+  4. If the abstract does not state an aspect, give an empty list []. Do not
+     stretch: background about the field is not the TASK; "we present
+     results" or "results are discussed" states no RESULT; "we discuss" or
+     "we review" without saying how names no METHOD.
+  5. The same text may appear under two aspects only when it states both,
+     e.g. "a new method for X" can be both METHOD and TASK.
+
+$examples
+REPLY FORMAT
+For the paper in the next message, reply with JSON exactly in this form:
+{
+  "TASK":        ["span", ...],
+  "METHOD":      ["span", ...],
+  "RESULT":      ["span", ...],
+  "POSITIONING": ["span", ...]
+}
+""")
+
+_EXTRACT_PAPER_TEMPLATE = Template("""\
+NOW MARK THIS PAPER
+
+Title: $title
+Abstract: $abstract
+
+Reply with the JSON object only.
+""")
+
+# Worked examples, reusing abstracts above (example papers are excluded from
+# the dataset). Every span is checked against its abstract at import time.
+_EX_P3 = ("Reduction of one-loop tensor 5-point integrals",
+    "A new method for the reduction of one-loop tensor 5-point integrals to "
+    "related 4-point integrals is proposed. In contrast to the usual "
+    "Passarino-Veltman reduction and other methods used in the literature, this "
+    "reduction avoids the occurrence of inverse Gram determinants, which "
+    "potentially cause severe numerical instabilities in practical calculations. "
+    "Explicit results for the 5-point tensor coefficients are presented up to "
+    "rank 4. The expressions for the reduction of the relevant 1-, 2-, 3-, and "
+    "4-point tensor coefficients to scalar integrals are also included; apart "
+    "from these standard integrals no other integrals are needed.")
+
+# (label, (title, abstract), answer)
+_EXTRACT_EXAMPLES = [
+    ("Several METHOD items, including a dataset; a gap stated as background contrast",
+     _EX_M1,
+     {"TASK": ["question answering from unstructured text"],
+      "METHOD": ["a two-step approach to question answering from unstructured text, "
+                 "consisting of a retrieval step and a comprehension step",
+                 "an RNN based attention model with a novel mixture mechanism for "
+                 "selecting answers from either retrieved articles or a fixed vocabulary",
+                 "a hand-crafted model and a neural model for ranking relevant articles",
+                 "WikiMovies dataset"],
+      "RESULT": ["We achieve state-of-the-art performance on WikiMovies dataset, "
+                 "reducing the error by 40%",
+                 "the importance of each of the introduced components"],
+      "POSITIONING": ["Information sources like Wikipedia, however, are not well "
+                      "structured and difficult to utilize in comparison with "
+                      "Knowledge Bases (KBs)"]}),
+
+    ("Limitations of earlier work are POSITIONING; general background is not TASK",
+     _EX_M2,
+     {"TASK": ["ASR, G2P and machine translation between two languages with similar "
+               "sentence structures"],
+      "METHOD": ["a novel attention mechanism that has local and monotonic properties",
+                 "Various ways to control those properties are also explored"],
+      "RESULT": ["the proposed encoder-decoder model with local monotonic attention "
+                 "could achieve significant performance improvements and reduce the "
+                 "computational complexity in comparison with the one that used the "
+                 "standard global attention architecture"],
+      "POSITIONING": ["it is computationally expensive and often produces misalignment "
+                      "on the longer input sequence",
+                      "it does not fit with monotonous or left-to-right nature in "
+                      "several tasks, such as automatic speech recognition (ASR), "
+                      "grapheme-to-phoneme (G2P), etc"]}),
+
+    ("Physics: one sentence can state both TASK and METHOD",
+     _EX_P3,
+     {"TASK": ["the reduction of one-loop tensor 5-point integrals to related "
+               "4-point integrals"],
+      "METHOD": ["A new method for the reduction of one-loop tensor 5-point integrals "
+                 "to related 4-point integrals"],
+      "RESULT": ["Explicit results for the 5-point tensor coefficients are presented "
+                 "up to rank 4",
+                 "The expressions for the reduction of the relevant 1-, 2-, 3-, and "
+                 "4-point tensor coefficients to scalar integrals are also included"],
+      "POSITIONING": ["In contrast to the usual Passarino-Veltman reduction and other "
+                      "methods used in the literature, this reduction avoids the "
+                      "occurrence of inverse Gram determinants, which potentially cause "
+                      "severe numerical instabilities in practical calculations"]}),
+
+    ("A short talk abstract: mentioning results without stating them gives []",
+     _EX_P1,
+     {"TASK": ["the evaluation of one-loop amplitude of arbitrary scattering processes"],
+      "METHOD": ["the reduction to scalar integrals is performed at the integrand level"],
+      "RESULT": [],
+      "POSITIONING": []}),
+]
+
+
+def _render_extract_examples(examples: list) -> str:
+    parts = ["WORKED EXAMPLES", ""]
+    for i, (label, (title, abstract), ans) in enumerate(examples, 1):
+        parts += [f"--- Example {i}: {label} ---",
+                  f"Title: {title}", f"Abstract: {abstract}", "",
+                  "Answer:", json.dumps(ans, indent=2, ensure_ascii=False), ""]
+    return "\n".join(parts)
+
+
+def _check_extract_examples() -> None:
+    for label, (_, abstract), ans in _EXTRACT_EXAMPLES:
+        for a in ASPECTS:
+            assert len(ans[a]) <= EXTRACT_MAX_SPANS, (label, a)
+            for span in ans[a]:
+                assert span in abstract, f"example span not verbatim ({label}, {a}): {span!r}"
+
+
+_check_extract_examples()
+
+EXTRACT_SYSTEM_MESSAGE = EXTRACT_SYSTEM_PROMPT + "\n" + _EXTRACT_TEMPLATE.substitute(
+    max_spans=EXTRACT_MAX_SPANS, examples=_render_extract_examples(_EXTRACT_EXAMPLES))
+
+
+def build_extraction_messages(title: str, abstract: str) -> list[dict]:
+    """Chat messages for extracting the aspect spans of one abstract: the shared
+    system message (identical for every paper, so it can be cached) and the paper."""
+    paper = _EXTRACT_PAPER_TEMPLATE.substitute(title=(title or "").strip(),
+                                               abstract=(abstract or "").strip())
+    return [{"role": "system", "content": EXTRACT_SYSTEM_MESSAGE},
+            {"role": "user", "content": paper}]
+
+
+def extraction_cache_key() -> str:
+    """prompt_cache_key for extraction requests (all share one system message)."""
+    return f"facet-extract-{EXTRACT_PROMPT_VERSION}"
+
+
+_QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+                         "\u2013": "-", "\u2014": "-", "\u00a0": " "})
+
+
+def _locate(span: str, abstract: str) -> tuple[int, int] | None:
+    """(start, end) of span in abstract: exact match first, then ignoring
+    differences in whitespace and in quote/dash characters only."""
+    i = abstract.find(span)
+    if i >= 0:
+        return i, i + len(span)
+    words = span.translate(_QUOTES).split()
+    if not words:
+        return None
+    pattern = r"\s+".join(re.escape(w) for w in words)
+    m = re.search(pattern, abstract.translate(_QUOTES))   # same length: offsets carry over
+    return (m.start(), m.end()) if m else None
+
+
+def parse_extraction(text: str, abstract: str) -> dict:
+    """Parse and check an extraction reply against the abstract it came from.
+
+    Returns {"aspects": {aspect: [{"text", "start", "end"}, ...]},
+             "rejected": [{"aspect", "text"}, ...]}.
+    "text" is always the abstract's own characters (abstract[start:end]). Spans
+    not found verbatim are rejected, not repaired; duplicates within an aspect
+    are dropped; at most EXTRACT_MAX_SPANS are kept per aspect.
+    Raises ValueError if the reply is not usable (re-ask the model then).
+    """
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text or "", re.S)
+        if not m:
+            raise ValueError("no JSON object in reply")
+        obj = json.loads(m.group(0))
+    aspects, rejected = {}, []
+    for a in ASPECTS:
+        spans = obj.get(a)
+        if spans is None:
+            raise ValueError(f"missing {a}")
+        if isinstance(spans, str):
+            spans = [spans] if spans.strip() else []
+        if not isinstance(spans, list):
+            raise ValueError(f"{a} is not a list")
+        kept, seen = [], set()
+        for s in spans:
+            s = str(s).strip()
+            if not s:
+                continue
+            loc = _locate(s, abstract)
+            if loc is None:
+                rejected.append({"aspect": a, "text": s})
+                continue
+            if loc in seen:
+                continue
+            seen.add(loc)
+            kept.append({"text": abstract[loc[0]:loc[1]], "start": loc[0], "end": loc[1]})
+        aspects[a] = sorted(kept, key=lambda d: d["start"])[:EXTRACT_MAX_SPANS]
+    return {"aspects": aspects, "rejected": rejected}
