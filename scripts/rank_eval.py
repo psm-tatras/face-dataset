@@ -168,13 +168,14 @@ COLS = ASPECTS + ["agg_acc", "agg_tau", "agg_ndcg"]
 
 
 def latex(table: pd.DataFrame, n_papers: int, n_pairs: int) -> str:
-    best = {c: table[c].max() for c in COLS}
+    # best value per column, computed separately within each family
+    best = table.groupby("family")[COLS].max()
 
-    def cell(v, c):
+    def cell(v, c, fam):
         if pd.isna(v):
             return "--"
         s = f"{v:.3f}"
-        return f"\\textbf{{{s}}}" if abs(v - best[c]) < 5e-4 else s
+        return f"\\textbf{{{s}}}" if abs(v - best.at[fam, c]) < 5e-4 else s
 
     lines = [
         "\\begin{table}[t]",
@@ -196,7 +197,7 @@ def latex(table: pd.DataFrame, n_papers: int, n_pairs: int) -> str:
         rows = table[table.family == fam]
         for k, (_, r) in enumerate(rows.iterrows()):
             label = f"\\multirow{{{len(rows)}}}{{*}}{{\\textit{{{fam}}}}}" if k == 0 else ""
-            lines.append(f"{label} & {r.method} & " + " & ".join(cell(r[c], c) for c in COLS) + " \\\\")
+            lines.append(f"{label} & {r.method} & " + " & ".join(cell(r[c], c, fam) for c in COLS) + " \\\\")
         lines.append("\\midrule" if f_i < len(fams) - 1 else "\\bottomrule")
     lines += [
         "\\end{tabular}",
@@ -209,7 +210,7 @@ def latex(table: pd.DataFrame, n_papers: int, n_pairs: int) -> str:
         "per-aspect differences come from the aspect's gold grades and from which pairs are graded "
         "(pairs graded NA are excluded). "
         "Aggregate pools the four aspects: Acc.\\ over all their reference pairs, $\\tau_b$ and nDCG "
-        "averaged over the aspects.}",
+        "averaged over the aspects. Best value per column within each family in bold.}",
         "\\label{tab:rank-eval}",
         "\\end{table}",
     ]

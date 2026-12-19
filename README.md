@@ -51,15 +51,7 @@ DEEPSEEK_MODEL=...         # notebook only
 Data files are not in git (`*.json`, `*.jsonl` and `*.csv` are ignored); keep them
 alongside the code in these folders.
 
-| Folder | Contents |
-|---|---|
-| `10K-data/facet_5K_1/`, `facet_5K_2/` | One JSON file per citing paper: `m_id`, `m_title`, `m_abstract` and up to 25 `references`, each with title, abstract, citation contexts and FACET scores. |
-| `10K-data/qwen_domains_5K_*.json` | `{m_id: domain}` labels from the Qwen classifier ([notebooks/qwen_domain_classification.ipynb](notebooks/qwen_domain_classification.ipynb)); `*_conf.json` holds the confidences. |
-| `10K-data/kappa-test-set/` | 1,000 papers (500 physics, 500 CS) graded by two judges for agreement. |
-| `3K-data/json/` | The released grades: every gpt-6-luna `records.jsonl`, one file per run (`<run>__<prompt version>__records.jsonl`). Currently 4,546 papers and 92,246 pairs. |
-| `3K-data/aspect/`, `3K-data/aspect-extracted/` | 50 papers (25 physics, 25 CS) with extracted aspect spans for them and their references, plus baseline similarities and the ranking evaluation. |
-| `outputs/batches/<run_id>/` | One folder per grading run (see below). |
-| `outputs/extractions/` | Processed-ID lists for extraction. |
+Find it [here](https://zenodo.org/records/25368434)
 
 ## Pipeline
 
